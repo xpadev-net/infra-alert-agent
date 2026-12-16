@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# Runs inside the investigation Job. The agent only edits the working tree;
+# this wrapper (not the model) holds the GitHub token and does push + PR.
+set -euo pipefail
+
+: "${OPENCODE_API_KEY:?}" "${GITHUB_TOKEN:?}" "${ALERT_JSON:?}" "${JOB_NAME:?}"
+REPO="${TARGET_REPO:-xpadev-net/infra}"
+BASE="${TARGET_BASE_BRANCH:-master}"
+MODEL="${OPENCODE_MODEL:-opencode-go/deepseek-v4.1-flash-1214}"
+ALERTNAME="$(jq -r '.alertname' <<<"$ALERT_JSON")"
+BRANCH="claude/alert-${JOB_NAME}"
+
+post_discord() {
+  [ -n "${DISCORD_WEBHOOK_URL:-}" ] || return 0
+  jq -n --arg c "$1" '{content: ($c[0:1900])}' | curl -fsS -H 'Content-Type: application/json' -d @- "$DISCORD_WEBHOOK_URL" >/dev/null || true
+}
+
+mkdir -p /work "$HOME/.local/share/opencode"
+git clone --depth 50 "https://x-access-token:${GITHUB_TOKEN}@github.com/${REPO}.git" /work/repo
+cd /work/repo
+git config user.name "alert-agent"
+git config user.email "alert-agent@users.noreply.github.com"
+git checkout -b "$BRANCH" "origin/${BASE}"
+
+jq -n --arg k "$OPENCODE_API_KEY" '{"opencode-go": {type: "api", key: $k}}' > "$HOME/.local/share/opencode/auth.json"
+export OPENCODE_CONFIG_CONTENT="$(jq -n --arg m "$MODEL" '{"$schema":"https://opencode.ai/config.json", model:$m, autoupdate:false, share:"disabled", permission:{edit:"allow", bash:"allow", webfetch:"deny"}}')"
+
+PROMPT="$(sed "s|__ALERT_JSON__|$(jq -c . <<<"$ALERT_JSON" | sed 's/[&|\\]/\\&/g')|" /job/prompt.md)"
+
+# Strip every secret from the agent's environment.
+set +e
+env -u GITHUB_TOKEN -u OPENCODE_API_KEY -u DISCORD_WEBHOOK_URL -u ALERT_JSON \
+  timeout 1200 opencode run "$PROMPT" > /work/agent.log 2>&1
+AGENT_RC=$?
+set -e
+echo "agent exit code: $AGENT_RC"; tail -n 40 /work/agent.log || true
+
+if [ -n "$(git status --porcelain)" ]; then
+  TITLE="$(head -n1 /work/pr.md 2>/dev/null | sed 's/^# *//')"; : "${TITLE:=Fix: ${ALERTNAME}}"
+  BODY="$(tail -n +2 /work/pr.md 2>/dev/null || echo 'See alert-agent investigation.')"
+  git add -A && git commit -q -m "${TITLE}"
+  git push -q origin "$BRANCH"
+  PR_JSON="$(jq -n --arg t "[alert-agent] $TITLE" --arg b "$BODY
+
+---
+Triggered by Grafana alert \`${ALERTNAME}\` (job \`${JOB_NAME}\`). Auto-generated; review carefully. Never auto-merged." --arg h "$BRANCH" --arg base "$BASE" '{title:$t, body:$b, head:$h, base:$base, draft:true}' \
+    | curl -fsS -H "Authorization: Bearer ${GITHUB_TOKEN}" -H 'Accept: application/vnd.github+json' -d @- "https://api.github.com/repos/${REPO}/pulls")"
+  post_discord "🛠️ alert-agent: 修正PRを作成しました (${ALERTNAME}): $(jq -r .html_url <<<"$PR_JSON")"
+elif [ -s /work/report.md ]; then
+  post_discord "📝 alert-agent: 調査結果 (${ALERTNAME})
+$(head -c 1500 /work/report.md)"
+else
+  post_discord "⚠️ alert-agent: ${ALERTNAME} の調査は結論なしで終了しました (exit ${AGENT_RC}, job ${JOB_NAME})"
+fi

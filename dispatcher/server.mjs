@@ -1,0 +1,138 @@
+// Grafana webhook -> Kubernetes Job dispatcher. Zero dependencies (Node >= 20).
+import http from "node:http";
+import crypto from "node:crypto";
+import fs from "node:fs";
+
+const env = (k, d) => process.env[k] ?? d;
+const PORT = Number(env("PORT", "8080"));
+const NAMESPACE = env("JOB_NAMESPACE", "alert-agent");
+const SHARED_SECRET = env("WEBHOOK_SECRET", "");
+const ALLOWED_ALERTS = env("ALLOWED_ALERTS", "Kubernetes Job failed").split(",").map((s) => s.trim()).filter(Boolean);
+const COOLDOWN_S = Number(env("COOLDOWN_SECONDS", "21600"));
+const MAX_CONCURRENT = Number(env("MAX_CONCURRENT", "1"));
+const MAX_PER_DAY = Number(env("MAX_PER_DAY", "10"));
+const USAGE_MAX_PERCENT = Number(env("USAGE_MAX_PERCENT", "90"));
+const JOB_IMAGE = env("JOB_IMAGE", "ghcr.io/xpadev-net/infra-alert-agent:latest");
+const JOB_SA = env("JOB_SERVICE_ACCOUNT", "alert-agent-job");
+const JOB_SECRET = env("JOB_SECRET_NAME", "alert-agent-job");
+const DEADLINE_S = Number(env("JOB_DEADLINE_SECONDS", "1500"));
+const OPENCODE_API_KEY = env("OPENCODE_API_KEY", "");
+const DISCORD_WEBHOOK_URL = env("DISCORD_WEBHOOK_URL", "");
+
+const K8S = "https://kubernetes.default.svc";
+const token = () => fs.readFileSync("/var/run/secrets/kubernetes.io/serviceaccount/token", "utf8");
+const ca = (() => { try { return fs.readFileSync("/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"); } catch { return undefined; } })();
+
+// Node's fetch has no CA option; use the cluster CA via NODE_EXTRA_CA_CERTS (set in the Deployment).
+async function k8s(method, path, body) {
+  const res = await fetch(K8S + path, {
+    method,
+    headers: { Authorization: `Bearer ${token()}`, "Content-Type": "application/json" },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const text = await res.text();
+  if (!res.ok) throw new Error(`k8s ${method} ${path} -> ${res.status}: ${text.slice(0, 300)}`);
+  return text ? JSON.parse(text) : {};
+}
+
+const log = (msg, extra = {}) => console.log(JSON.stringify({ t: new Date().toISOString(), msg, ...extra }));
+const slug = (s) => s.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 30) || "alert";
+const fpHash = (s) => crypto.createHash("sha256").update(s).digest("hex").slice(0, 16);
+
+function authorized(req) {
+  const h = req.headers["authorization"] || "";
+  const given = Buffer.from(h.replace(/^Bearer\s+/i, ""));
+  const want = Buffer.from(SHARED_SECRET);
+  return want.length > 0 && given.length === want.length && crypto.timingSafeEqual(given, want);
+}
+
+async function notify(text) {
+  if (!DISCORD_WEBHOOK_URL) return;
+  try {
+    await fetch(DISCORD_WEBHOOK_URL, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ content: text.slice(0, 1900) }) });
+  } catch (e) { log("discord failed", { err: String(e) }); }
+}
+
+// OpenCode Go usage meters (rolling / weekly / monthly). The exact response schema is
+// not documented in detail, so parse defensively and fail open (but log).
+async function usageOk() {
+  if (!OPENCODE_API_KEY) return true;
+  try {
+    const res = await fetch("https://opencode.ai/inference/go/v1/usage", { headers: { Authorization: `Bearer ${OPENCODE_API_KEY}` } });
+    if (!res.ok) { log("usage check http error", { status: res.status }); return true; }
+    const j = await res.json();
+    const percents = [];
+    for (const k of ["rolling", "weekly", "monthly"]) {
+      const m = j?.[k] ?? j?.data?.[k];
+      if (!m) continue;
+      const p = m.usagePercent ?? m.percent ?? m.usedPercent ?? (m.limit ? (100 * (m.used ?? 0)) / m.limit : undefined);
+      if (typeof p === "number") percents.push(p);
+    }
+    log("usage", { percents });
+    return !percents.some((p) => p >= USAGE_MAX_PERCENT);
+  } catch (e) { log("usage check failed", { err: String(e) }); return true; }
+}
+
+async function listJobs(selector) {
+  const q = selector ? `?labelSelector=${encodeURIComponent(selector)}` : "";
+  return (await k8s("GET", `/apis/batch/v1/namespaces/${NAMESPACE}/jobs${q}`)).items || [];
+}
+
+async function handleAlert(a) {
+  const labels = a.labels || {};
+  const alertname = labels.alertname || "unknown";
+  if (!ALLOWED_ALERTS.includes(alertname)) return { skipped: "not-allowlisted" };
+  const fp = fpHash(a.fingerprint || JSON.stringify(labels));
+
+  const jobs = await listJobs();
+  const now = Date.now();
+  const age = (j) => (now - Date.parse(j.metadata.creationTimestamp)) / 1000;
+  if (jobs.some((j) => j.metadata.labels?.["alert-agent/fingerprint"] === fp && age(j) < COOLDOWN_S)) return { skipped: "cooldown" };
+  const active = jobs.filter((j) => !(j.status?.succeeded || j.status?.failed)).length;
+  if (active >= MAX_CONCURRENT) { await notify(`⏭️ alert-agent: 同時実行上限のため調査をスキップ: ${alertname}`); return { skipped: "concurrency" }; }
+  if (jobs.filter((j) => age(j) < 86400).length >= MAX_PER_DAY) { await notify(`⏭️ alert-agent: 1日の上限のため調査をスキップ: ${alertname}`); return { skipped: "daily-cap" }; }
+  if (!(await usageOk())) { await notify(`⏭️ alert-agent: OpenCode Goの枠が少ないため調査をスキップ: ${alertname}`); return { skipped: "usage" }; }
+
+  const name = `alert-${slug(alertname)}-${fp.slice(0, 6)}-${now.toString(36)}`;
+  const alertJson = JSON.stringify({ alertname, status: a.status, labels, annotations: a.annotations, startsAt: a.startsAt, generatorURL: a.generatorURL, valueString: a.valueString }).slice(0, 8000);
+  await k8s("POST", `/apis/batch/v1/namespaces/${NAMESPACE}/jobs`, {
+    apiVersion: "batch/v1", kind: "Job",
+    metadata: { name, namespace: NAMESPACE, labels: { app: "alert-agent-job", "alert-agent/fingerprint": fp } },
+    spec: {
+      backoffLimit: 0, activeDeadlineSeconds: DEADLINE_S, ttlSecondsAfterFinished: 86400,
+      template: {
+        metadata: { labels: { app: "alert-agent-job" } },
+        spec: {
+          restartPolicy: "Never", serviceAccountName: JOB_SA,
+          containers: [{
+            name: "agent", image: JOB_IMAGE, imagePullPolicy: "Always",
+            env: [{ name: "ALERT_JSON", value: alertJson }, { name: "JOB_NAME", value: name }],
+            envFrom: [{ secretRef: { name: JOB_SECRET } }],
+            resources: { requests: { cpu: "200m", memory: "512Mi" }, limits: { cpu: "1", memory: "2Gi" } },
+          }],
+        },
+      },
+    },
+  });
+  await notify(`🔎 alert-agent: 調査を開始しました: ${alertname} (job ${name})`);
+  return { created: name };
+}
+
+http.createServer(async (req, res) => {
+  const send = (code, obj) => { res.writeHead(code, { "Content-Type": "application/json" }); res.end(JSON.stringify(obj)); };
+  if (req.method === "GET" && req.url === "/healthz") return send(200, { ok: true });
+  if (req.method !== "POST" || req.url !== "/webhook/grafana") return send(404, { error: "not found" });
+  if (!authorized(req)) return send(401, { error: "unauthorized" });
+  let body = "";
+  for await (const c of req) { body += c; if (body.length > 1_000_000) return send(413, { error: "too large" }); }
+  try {
+    const payload = JSON.parse(body);
+    const results = [];
+    for (const a of payload.alerts || []) {
+      if (a.status !== "firing") continue;
+      try { results.push(await handleAlert(a)); } catch (e) { log("alert failed", { err: String(e) }); results.push({ error: String(e) }); }
+    }
+    log("webhook handled", { results });
+    send(200, { results });
+  } catch (e) { send(400, { error: String(e) }); }
+}).listen(PORT, () => log("listening", { port: PORT, namespace: NAMESPACE, allowed: ALLOWED_ALERTS }));
