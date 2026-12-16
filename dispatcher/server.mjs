@@ -73,7 +73,7 @@ async function opencodeToken() {
       subject_token: subject,
     }),
   });
-  if (!res.ok) throw new Error(`token exchange failed: ${res.status}`);
+  if (!res.ok) throw new Error(`token exchange failed: ${res.status} ${(await res.text()).slice(0, 300)}`);
   const j = await res.json();
   cached = { token: j.access_token, exp: Date.now() + Math.max(30, (j.expires_in ?? 300) - 30) * 1000 };
   return cached.token;
