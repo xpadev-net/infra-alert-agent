@@ -4,10 +4,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends git curl jq ca-
     && chmod +x /usr/local/bin/kubectl \
     && rm -rf /var/lib/apt/lists/*
 RUN npm install -g opencode-ai
+COPY lib /app/lib
 COPY dispatcher /app/dispatcher
+COPY controller /app/controller
 COPY job /job
 RUN useradd -m -u 10001 agent && mkdir /work && chown agent /work
 USER 10001
 WORKDIR /app
-# Dispatcher: node /app/dispatcher/server.mjs   Job: /job/entrypoint.sh
+# Dispatcher: node /app/dispatcher/server.mjs   Controller: node /app/controller/server.mjs   Job: /job/entrypoint.sh
 CMD ["node", "/app/dispatcher/server.mjs"]
