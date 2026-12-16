@@ -45,11 +45,16 @@ finish() { # $1 = JSON for the controller (read from the termination message)
 # OpenCode credentials: exchange the projected ServiceAccount token (OIDC) unless a static key is given.
 if [ -z "${OPENCODE_API_KEY:-}" ]; then
   : "${OPENCODE_CLIENT_ID:?OPENCODE_CLIENT_ID or OPENCODE_API_KEY required}"
-  EX="$(curl -sS --fail-with-body https://opencode.ai/console/auth/oauth/token \
-    -d grant_type=urn:ietf:params:oauth:grant-type:token-exchange \
-    -d subject_token_type=urn:ietf:params:oauth:token-type:jwt \
-    -d client_id="$OPENCODE_CLIENT_ID" \
-    --data-urlencode subject_token@/var/run/secrets/opencode/token)" || { echo "token exchange failed: $EX" >&2; exit 1; }
+  EX=""
+  for i in 1 2 3 4 5; do
+    EX="$(curl -sS --fail-with-body --connect-timeout 5 --max-time 20 https://opencode.ai/console/auth/oauth/token \
+      -d grant_type=urn:ietf:params:oauth:grant-type:token-exchange \
+      -d subject_token_type=urn:ietf:params:oauth:token-type:jwt \
+      -d client_id="$OPENCODE_CLIENT_ID" \
+      --data-urlencode subject_token@/var/run/secrets/opencode/token)" && break
+    echo "token exchange attempt $i failed: $EX" >&2; EX=""; sleep $((i * 5))
+  done
+  [ -n "$EX" ] || { echo "token exchange failed after retries" >&2; exit 1; }
   OPENCODE_API_KEY="$(jq -er .access_token <<<"$EX")"
   echo "opencode token exchanged (expires_in=$(jq -r .expires_in <<<"$EX"))"
 fi
@@ -88,8 +93,8 @@ if [ -n "$(git status --porcelain)" ]; then
 
 ---
 Triggered by Grafana alert \`${ALERTNAME}\` (job \`${JOB_NAME}\`). Auto-generated; review carefully. Never auto-merged." --arg h "$BRANCH" --arg base "$BASE" '{title:$t, body:$b, head:$h, base:$base, draft:true}' \
-    | curl -fsS -H "Authorization: Bearer ${GITHUB_TOKEN}" -H 'Accept: application/vnd.github+json' -d @- "https://api.github.com/repos/${REPO}/pulls")"
-  PR_URL="$(jq -r .html_url <<<"$PR_JSON")"
+    | curl -fsS -H "Authorization: Bearer ${GITHUB_TOKEN}" -H 'Accept: application/vnd.github+json' -d @- "https://api.github.com/repos/${REPO}/pulls")" || { echo "PR creation failed" >&2; PR_JSON="{}"; }
+  PR_URL="$(jq -r '.html_url // empty' <<<"$PR_JSON")"
 fi
 
 # Full report: the agent's report.md, else the PR description, else a stub.
@@ -105,6 +110,6 @@ REPORT=/work/final-report.md
   echo; echo "## Alert"; echo '```json'; jq . <<<"$ALERT_JSON"; echo '```'
 } > "$REPORT"
 REPORT_URL="$(publish_report "$REPORT")"
-SUMMARY="$(grep -v '^[#`-]' /work/report.md 2>/dev/null | grep -v '^[[:space:]]*$' | head -n3 | tr '\n' ' ' | head -c 300)"
+SUMMARY="$( { grep -v '^[#`-]' /work/report.md 2>/dev/null | grep -v '^[[:space:]]*$' | head -n3 | tr '\n' ' ' | cut -c1-300; } 2>/dev/null || true )"
 finish "$(jq -nc --arg r "$REPORT_URL" --arg p "$PR_URL" --arg s "$SUMMARY" --arg rc "$AGENT_RC" '{reportUrl:$r, prUrl:$p, summary:$s, agentExit:$rc}')"
 echo "report: ${REPORT_URL:-<publish failed>} pr: ${PR_URL:-none}"
