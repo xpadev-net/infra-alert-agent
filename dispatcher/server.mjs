@@ -148,7 +148,7 @@ async function handleAlert(a) {
           restartPolicy: "Never", serviceAccountName: JOB_SA,
           volumes: [{ name: "opencode-oidc", projected: { sources: [{ serviceAccountToken: { audience: "https://opencode.ai/console", expirationSeconds: 3600, path: "token" } }] } }],
           containers: [{
-            name: "agent", image: JOB_IMAGE, imagePullPolicy: "Always",
+            name: "agent", image: JOB_IMAGE, command: ["/job/entrypoint.sh"], imagePullPolicy: "Always",
             env: [
               { name: "ALERT_JSON", value: alertJson }, { name: "JOB_NAME", value: name },
               { name: "OPENCODE_CLIENT_ID", value: OPENCODE_CLIENT_ID },
