@@ -7,7 +7,7 @@ Grafana alert → in-cluster dispatcher → `AlertInvestigation` CR → controll
 - `job/entrypoint.sh`: clones infra, runs `opencode run` with a read-only kubeconfig (ServiceAccount) and **no** GitHub token in the agent's environment; the wrapper pushes a `claude/alert-*` branch and opens a **draft** PR. Never merges.
 - Manifests live in `xpadev-net/infra` (ArgoCD). This repo is public: no secrets here.
 
-Env/secrets (Job secret `alert-agent-job`): `OPENCODE_API_KEY`, `GITHUB_TOKEN` (fine-grained, infra only: contents+pull requests write), `DISCORD_WEBHOOK_URL`.
+Env/secrets (Job secret `alert-agent-job`): `OPENCODE_API_KEY`, `GITHUB_TOKEN` (fine-grained, infra only: contents+pull requests write).
 Model is `OPENCODE_MODEL` (set on the controller, passed to Jobs; default `opencode-go/deepseek-v4.1-flash`; verify against `/inference/go/v1/models`).
 
 ## CRD
@@ -18,3 +18,6 @@ Model is `OPENCODE_MODEL` (set on the controller, passed to Jobs; default `openc
 resources:
   - github.com/xpadev-net/infra-alert-agent//deploy/crd?ref=<commit-sha>
 ```
+
+## Reports
+Each investigation publishes its full report as `reports/YYYY-MM-DD/<alert>-<job>.md` on the base branch of the target repo (`[skip ci]`; falls back to the orphan branch `alert-reports` if the push is rejected; override with `REPORT_BRANCH`). The Job passes `{reportUrl, prUrl, summary}` to the controller via its termination message, which lands in the CR `status`. There is no Discord notification; the draft fix PR (if any) is separate.

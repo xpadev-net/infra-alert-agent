@@ -17,15 +17,7 @@ const OPENCODE_MODEL = env("OPENCODE_MODEL", ""); // empty = entrypoint default
 const MAX_CONCURRENT = Number(env("MAX_CONCURRENT", "1"));
 const MAX_PER_DAY = Number(env("MAX_PER_DAY", "10"));
 const QUEUE_TTL_S = Number(env("QUEUE_TTL_SECONDS", "86400")); // Pending longer than this -> Expired (dead letter)
-const DISCORD_WEBHOOK_URL = env("DISCORD_WEBHOOK_URL", "");
 const RETENTION_S = Number(env("CR_RETENTION_SECONDS", "604800"));
-
-async function notify(text) {
-  if (!DISCORD_WEBHOOK_URL) return;
-  try {
-    await fetch(DISCORD_WEBHOOK_URL, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ content: text.slice(0, 1900) }) });
-  } catch (e) { log("discord failed", { err: String(e) }); }
-}
 
 // usageOk() hits the OpenCode API; don't do that on every 10s tick while blocked.
 let usageCache = { ok: true, at: 0 };
@@ -68,6 +60,18 @@ function jobFor(cr) {
   };
 }
 
+// The Job publishes its report and writes {reportUrl, prUrl, summary} to its termination message.
+async function result(name) {
+  try {
+    const pods = await k8s("GET", `/api/v1/namespaces/${WORKER_NAMESPACE}/pods?labelSelector=${encodeURIComponent(`job-name=${name}`)}`);
+    for (const p of pods.items || []) {
+      const msg = p.status?.containerStatuses?.[0]?.state?.terminated?.message;
+      if (msg) { const r = JSON.parse(msg); return { reportUrl: r.reportUrl || undefined, prUrl: r.prUrl || undefined, summary: r.summary || undefined }; }
+    }
+  } catch (e) { log("result read failed", { name, err: String(e) }); }
+  return {};
+}
+
 // Running CRs follow their Job; terminal CRs (Succeeded / Failed = dead letters /
 // Expired) are kept for inspection and garbage-collected after RETENTION_S.
 async function reconcile(cr) {
@@ -80,10 +84,10 @@ async function reconcile(cr) {
       if (e.status === 404) { await setStatus(name, { phase: "Failed", message: "job disappeared", finishedAt: new Date().toISOString() }); return; }
       throw e;
     }
-    if (job.status?.succeeded) await setStatus(name, { phase: "Succeeded", finishedAt: new Date().toISOString() });
+    if (job.status?.succeeded) await setStatus(name, { phase: "Succeeded", ...(await result(name)), finishedAt: new Date().toISOString() });
     else if (job.status?.failed) {
       const cond = (job.status.conditions || []).find((c) => c.type === "Failed");
-      await setStatus(name, { phase: "Failed", message: cond?.reason || "job failed", finishedAt: new Date().toISOString() });
+      await setStatus(name, { phase: "Failed", message: cond?.reason || "job failed", ...(await result(name)), finishedAt: new Date().toISOString() });
     }
     return;
   }
@@ -110,7 +114,6 @@ async function schedule(items) {
     const name = cr.metadata.name;
     if ((now - Date.parse(cr.metadata.creationTimestamp)) / 1000 > QUEUE_TTL_S) {
       await setStatus(name, { phase: "Expired", message: "waited in the queue too long", finishedAt: new Date().toISOString() });
-      await notify(`⌛ alert-agent: 順番待ちの期限が切れたため調査をやめました: ${cr.spec.alertname} (${name})`);
       continue;
     }
     if (running >= MAX_CONCURRENT) { await wait(cr, "waiting: concurrency"); continue; }
@@ -120,7 +123,6 @@ async function schedule(items) {
     await setStatus(name, { phase: "Running", jobName: name, startedAt: new Date().toISOString(), message: "" });
     running++; startedToday++;
     log("job created", { name });
-    await notify(`🔎 alert-agent: 調査を開始しました: ${cr.spec.alertname} (job ${name})`);
   }
 }
 

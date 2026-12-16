@@ -10,9 +10,36 @@ MODEL="${OPENCODE_MODEL:-opencode-go/deepseek-v4.1-flash}"
 ALERTNAME="$(jq -r '.alertname' <<<"$ALERT_JSON")"
 BRANCH="claude/alert-${JOB_NAME}"
 
-post_discord() {
-  [ -n "${DISCORD_WEBHOOK_URL:-}" ] || return 0
-  jq -n --arg c "$1" '{content: ($c[0:1900])}' | curl -fsS -H 'Content-Type: application/json' -d @- "$DISCORD_WEBHOOK_URL" >/dev/null || true
+REPORT_BRANCH="${REPORT_BRANCH:-$BASE}"      # reports are committed straight to the base branch
+REPORT_FALLBACK_BRANCH="${REPORT_FALLBACK_BRANCH:-alert-reports}"   # orphan branch if the base branch rejects the push
+
+# Publish the full report as a file committed directly to the base branch (no PR, no size limit).
+# The commit message carries [skip ci]; the infra workflows are also path-filtered, so reports/ triggers nothing.
+# Prints the report URL on stdout. Never fails the Job.
+publish_report() {
+  local file="$1" day path dir
+  day="$(date -u +%F)"; path="reports/${day}/${ALERTNAME}-${JOB_NAME}.md"
+  dir="$(mktemp -d)"
+  (
+    set -e; cd "$dir"
+    git init -q; git config user.name "alert-agent"; git config user.email "alert-agent@users.noreply.github.com"
+    git remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${REPO}.git"
+    for br in "$REPORT_BRANCH" "$REPORT_FALLBACK_BRANCH"; do
+      for i in 1 2 3; do
+        if git fetch -q --depth=1 origin "$br" 2>/dev/null; then git checkout -q -B "$br" FETCH_HEAD; else git checkout -q --orphan "$br"; git rm -rfq . 2>/dev/null || true; fi
+        mkdir -p "$(dirname "$path")"; cp "$file" "$path"
+        git add -A && git commit -q -m "report: ${ALERTNAME} (${JOB_NAME}) [skip ci]"
+        if git push -q origin "$br"; then echo "$br" > "$dir.branch"; break 2; fi
+        sleep 2
+      done
+    done
+    [ -f "$dir.branch" ]
+  ) >&2 || { echo ""; return 0; }
+  echo "https://github.com/${REPO}/blob/$(cat "$dir.branch")/${path}"
+}
+
+finish() { # $1 = JSON for the controller (read from the termination message)
+  printf '%s' "$1" | head -c 3500 >/dev/termination-log || true
 }
 
 # OpenCode credentials: exchange the projected ServiceAccount token (OIDC) unless a static key is given.
@@ -51,6 +78,7 @@ AGENT_RC=${PIPESTATUS[0]}
 set -e
 echo "agent exit code: $AGENT_RC"
 
+PR_URL=""
 if [ -n "$(git status --porcelain)" ]; then
   TITLE="$(head -n1 /work/pr.md 2>/dev/null | sed 's/^# *//')"; : "${TITLE:=Fix: ${ALERTNAME}}"
   BODY="$(tail -n +2 /work/pr.md 2>/dev/null || echo 'See alert-agent investigation.')"
@@ -61,10 +89,22 @@ if [ -n "$(git status --porcelain)" ]; then
 ---
 Triggered by Grafana alert \`${ALERTNAME}\` (job \`${JOB_NAME}\`). Auto-generated; review carefully. Never auto-merged." --arg h "$BRANCH" --arg base "$BASE" '{title:$t, body:$b, head:$h, base:$base, draft:true}' \
     | curl -fsS -H "Authorization: Bearer ${GITHUB_TOKEN}" -H 'Accept: application/vnd.github+json' -d @- "https://api.github.com/repos/${REPO}/pulls")"
-  post_discord "🛠️ alert-agent: 修正PRを作成しました (${ALERTNAME}): $(jq -r .html_url <<<"$PR_JSON")"
-elif [ -s /work/report.md ]; then
-  post_discord "📝 alert-agent: 調査結果 (${ALERTNAME})
-$(head -c 1500 /work/report.md)"
-else
-  post_discord "⚠️ alert-agent: ${ALERTNAME} の調査は結論なしで終了しました (exit ${AGENT_RC}, job ${JOB_NAME})"
+  PR_URL="$(jq -r .html_url <<<"$PR_JSON")"
 fi
+
+# Full report: the agent's report.md, else the PR description, else a stub.
+REPORT=/work/final-report.md
+{
+  echo "# ${ALERTNAME} (${JOB_NAME})"; echo
+  echo "- time: $(date -u +%FT%TZ)  agent exit: ${AGENT_RC}"
+  [ -n "$PR_URL" ] && echo "- draft PR: ${PR_URL}"
+  echo
+  if [ -s /work/report.md ]; then cat /work/report.md
+  elif [ -s /work/pr.md ]; then cat /work/pr.md
+  else echo "(no conclusion; see agent log)"; fi
+  echo; echo "## Alert"; echo '```json'; jq . <<<"$ALERT_JSON"; echo '```'
+} > "$REPORT"
+REPORT_URL="$(publish_report "$REPORT")"
+SUMMARY="$(sed -n '1,/^## /{/^#/d;/^-/d;/^$/d;p}' /work/report.md 2>/dev/null | head -c 300)"
+finish "$(jq -nc --arg r "$REPORT_URL" --arg p "$PR_URL" --arg s "$SUMMARY" --arg rc "$AGENT_RC" '{reportUrl:$r, prUrl:$p, summary:$s, agentExit:$rc}')"
+echo "report: ${REPORT_URL:-<publish failed>} pr: ${PR_URL:-none}"
