@@ -4,7 +4,7 @@ metadata:
   name: alertinvestigations.alertagent.xpa.dev
 spec:
   group: alertagent.xpa.dev
-  scope: Namespaced
+  scope: Cluster
   names:
     kind: AlertInvestigation
     plural: alertinvestigations

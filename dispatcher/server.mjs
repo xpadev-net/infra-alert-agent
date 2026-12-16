@@ -2,7 +2,7 @@
 import http from "node:http";
 import crypto from "node:crypto";
 import fs from "node:fs";
-import { k8s, log, CR_PATH, GROUP, VERSION } from "../lib/k8s.mjs";
+import { k8s, log, CR_PATH, CRD_NAME, GROUP, VERSION } from "../lib/k8s.mjs";
 
 const env = (k, d) => process.env[k] ?? d;
 const PORT = Number(env("PORT", "8080"));
@@ -30,22 +30,21 @@ async function notify(text) {
   } catch (e) { log("discord failed", { err: String(e) }); }
 }
 
-// CRs are created at runtime, so Argo CD doesn't track them. Owning them by the
-// (Argo-managed, same-namespace) dispatcher Deployment makes them show up under it in the Argo CD tree
-// without becoming tracked/prunable resources.
+// CRs are created at runtime, so Argo CD doesn't track them. Owning them by the (Argo-managed, cluster-scoped)
+// CRD makes them show up in the Argo CD tree (CRD -> CR -> Job -> Pod) without becoming tracked/prunable.
 let ownerRef;
 async function ownerReferences() {
   if (ownerRef === undefined) {
     try {
-      const d = await k8s("GET", `/apis/apps/v1/namespaces/${NAMESPACE}/deployments/${OWNER_DEPLOYMENT}`);
-      ownerRef = [{ apiVersion: "apps/v1", kind: "Deployment", name: d.metadata.name, uid: d.metadata.uid }];
+      const d = await k8s("GET", `/apis/apiextensions.k8s.io/v1/customresourcedefinitions/${CRD_NAME}`);
+      ownerRef = [{ apiVersion: "apiextensions.k8s.io/v1", kind: "CustomResourceDefinition", name: d.metadata.name, uid: d.metadata.uid }];
     } catch (e) { log("owner lookup failed", { err: String(e) }); return undefined; }
   }
   return ownerRef;
 }
 
 async function listInvestigations() {
-  return (await k8s("GET", CR_PATH(NAMESPACE))).items || [];
+  return (await k8s("GET", CR_PATH())).items || [];
 }
 
 // Concurrent webhook deliveries (Grafana retries/duplicates) must not race the
@@ -66,9 +65,9 @@ async function handleAlert(a) {
 
   const name = `alert-${slug(alertname)}-${fp.slice(0, 6)}-${now.toString(36)}`;
   const alertJson = JSON.stringify({ alertname, status: a.status, labels, annotations: a.annotations, startsAt: a.startsAt, generatorURL: a.generatorURL, valueString: a.valueString }).slice(0, 8000);
-  await k8s("POST", CR_PATH(NAMESPACE), {
+  await k8s("POST", CR_PATH(), {
     apiVersion: `${GROUP}/${VERSION}`, kind: "AlertInvestigation",
-    metadata: { name, namespace: NAMESPACE, labels: { "alert-agent/fingerprint": fp }, ownerReferences: await ownerReferences() },
+    metadata: { name, labels: { "alert-agent/fingerprint": fp }, ownerReferences: await ownerReferences() },
     spec: { alertname, fingerprint: fp, alertJson },
   });
   await notify(`🔎 alert-agent: 調査をキューに追加しました: ${alertname} (${name})`);
