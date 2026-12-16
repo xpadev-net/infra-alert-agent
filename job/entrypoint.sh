@@ -36,7 +36,7 @@ git checkout -b "$BRANCH" "origin/${BASE}"
 jq -n --arg k "$OPENCODE_API_KEY" '{"opencode-go": {type: "api", key: $k}}' > "$HOME/.local/share/opencode/auth.json"
 # Preflight: does the (exchanged) token work on the Go endpoint, and is the model listed?
 MODEL_ID="${MODEL#opencode-go/}"
-MODELS_HTTP="$(curl -sS -o /work/models.json -w '%{http_code}' -H "Authorization: Bearer ${OPENCODE_API_KEY}" https://opencode.ai/inference/go/v1/models || true)"
+MODELS_HTTP="$(curl -sS --connect-timeout 5 --max-time 15 -o /work/models.json -w '%{http_code}' -H "Authorization: Bearer ${OPENCODE_API_KEY}" https://opencode.ai/inference/go/v1/models || true)"
 echo "preflight: GET /inference/go/v1/models -> HTTP ${MODELS_HTTP}; model '${MODEL_ID}' listed: $(jq -r --arg m "$MODEL_ID" '[.data[]?.id] | index($m) != null' /work/models.json 2>/dev/null || echo unknown)"
 echo "available models: $(jq -r '[.data[]?.id] | join(", ")' /work/models.json 2>/dev/null | head -c 600)"
 export OPENCODE_CONFIG_CONTENT="$(jq -n --arg m "$MODEL" '{"$schema":"https://opencode.ai/config.json", model:$m, autoupdate:false, share:"disabled", permission:{edit:"allow", bash:"allow", webfetch:"deny"}}')"
