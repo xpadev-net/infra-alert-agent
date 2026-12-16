@@ -2,44 +2,23 @@
 import http from "node:http";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import { k8s, log, CR_PATH, GROUP, VERSION } from "../lib/k8s.mjs";
 
 const env = (k, d) => process.env[k] ?? d;
 const PORT = Number(env("PORT", "8080"));
-const NAMESPACE = env("JOB_NAMESPACE", "alert-agent");
+const NAMESPACE = env("NAMESPACE", "alert-agent"); // where AlertInvestigation CRs live
 const SHARED_SECRET = env("WEBHOOK_SECRET", "");
 const ALLOWED_ALERTS = env("ALLOWED_ALERTS", "Kubernetes Job failed").split(",").map((s) => s.trim()).filter(Boolean);
 const COOLDOWN_S = Number(env("COOLDOWN_SECONDS", "21600"));
 const MAX_CONCURRENT = Number(env("MAX_CONCURRENT", "1"));
 const MAX_PER_DAY = Number(env("MAX_PER_DAY", "10"));
 const USAGE_MAX_PERCENT = Number(env("USAGE_MAX_PERCENT", "90"));
-const JOB_IMAGE = env("JOB_IMAGE", "ghcr.io/xpadev-net/infra-alert-agent:latest");
-const JOB_SA = env("JOB_SERVICE_ACCOUNT", "alert-agent-job");
-const JOB_SECRET = env("JOB_SECRET_NAME", "alert-agent-job");
-const DEADLINE_S = Number(env("JOB_DEADLINE_SECONDS", "1500"));
 const OPENCODE_API_KEY = env("OPENCODE_API_KEY", ""); // optional fallback; OIDC is preferred
 const OPENCODE_CLIENT_ID = env("OPENCODE_CLIENT_ID", ""); // OpenCode service account (custom OIDC) client id, not a secret
-const OPENCODE_MODEL = env("OPENCODE_MODEL", ""); // empty = entrypoint default
 const OIDC_TOKEN_FILE = env("OIDC_TOKEN_FILE", "/var/run/secrets/opencode/token");
 const DISCORD_WEBHOOK_URL = env("DISCORD_WEBHOOK_URL", "");
 const OWNER_DEPLOYMENT = env("DISPATCHER_DEPLOYMENT", "alert-agent-dispatcher");
 
-const K8S = "https://kubernetes.default.svc";
-const token = () => fs.readFileSync("/var/run/secrets/kubernetes.io/serviceaccount/token", "utf8");
-const ca = (() => { try { return fs.readFileSync("/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"); } catch { return undefined; } })();
-
-// Node's fetch has no CA option; use the cluster CA via NODE_EXTRA_CA_CERTS (set in the Deployment).
-async function k8s(method, path, body) {
-  const res = await fetch(K8S + path, {
-    method,
-    headers: { Authorization: `Bearer ${token()}`, "Content-Type": "application/json" },
-    body: body ? JSON.stringify(body) : undefined,
-  });
-  const text = await res.text();
-  if (!res.ok) throw new Error(`k8s ${method} ${path} -> ${res.status}: ${text.slice(0, 300)}`);
-  return text ? JSON.parse(text) : {};
-}
-
-const log = (msg, extra = {}) => console.log(JSON.stringify({ t: new Date().toISOString(), msg, ...extra }));
 const slug = (s) => s.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 30) || "alert";
 const fpHash = (s) => crypto.createHash("sha256").update(s).digest("hex").slice(0, 16);
 
@@ -102,8 +81,8 @@ async function usageOk() {
   } catch (e) { log("usage check failed", { err: String(e) }); return true; }
 }
 
-// Jobs are created at runtime, so Argo CD doesn't track them. Owning them by the
-// (Argo-managed) dispatcher Deployment makes them show up under it in the Argo CD tree
+// CRs are created at runtime, so Argo CD doesn't track them. Owning them by the
+// (Argo-managed, same-namespace) dispatcher Deployment makes them show up under it in the Argo CD tree
 // without becoming tracked/prunable resources.
 let ownerRef;
 async function ownerReferences() {
@@ -116,10 +95,10 @@ async function ownerReferences() {
   return ownerRef;
 }
 
-async function listJobs(selector) {
-  const q = selector ? `?labelSelector=${encodeURIComponent(selector)}` : "";
-  return (await k8s("GET", `/apis/batch/v1/namespaces/${NAMESPACE}/jobs${q}`)).items || [];
+async function listInvestigations() {
+  return (await k8s("GET", CR_PATH(NAMESPACE))).items || [];
 }
+const isActive = (c) => !["Succeeded", "Failed"].includes(c.status?.phase);
 
 async function handleAlert(a) {
   const labels = a.labels || {};
@@ -127,43 +106,23 @@ async function handleAlert(a) {
   if (!ALLOWED_ALERTS.includes(alertname)) return { skipped: "not-allowlisted" };
   const fp = fpHash(a.fingerprint || JSON.stringify(labels));
 
-  const jobs = await listJobs();
+  const jobs = await listInvestigations();
   const now = Date.now();
   const age = (j) => (now - Date.parse(j.metadata.creationTimestamp)) / 1000;
-  if (jobs.some((j) => j.metadata.labels?.["alert-agent/fingerprint"] === fp && age(j) < COOLDOWN_S)) return { skipped: "cooldown" };
-  const active = jobs.filter((j) => !(j.status?.succeeded || j.status?.failed)).length;
+  if (jobs.some((j) => j.spec?.fingerprint === fp && age(j) < COOLDOWN_S)) return { skipped: "cooldown" };
+  const active = jobs.filter(isActive).length;
   if (active >= MAX_CONCURRENT) { await notify(`⏭️ alert-agent: 同時実行上限のため調査をスキップ: ${alertname}`); return { skipped: "concurrency" }; }
   if (jobs.filter((j) => age(j) < 86400).length >= MAX_PER_DAY) { await notify(`⏭️ alert-agent: 1日の上限のため調査をスキップ: ${alertname}`); return { skipped: "daily-cap" }; }
   if (!(await usageOk())) { await notify(`⏭️ alert-agent: OpenCode Goの枠が少ないため調査をスキップ: ${alertname}`); return { skipped: "usage" }; }
 
   const name = `alert-${slug(alertname)}-${fp.slice(0, 6)}-${now.toString(36)}`;
   const alertJson = JSON.stringify({ alertname, status: a.status, labels, annotations: a.annotations, startsAt: a.startsAt, generatorURL: a.generatorURL, valueString: a.valueString }).slice(0, 8000);
-  await k8s("POST", `/apis/batch/v1/namespaces/${NAMESPACE}/jobs`, {
-    apiVersion: "batch/v1", kind: "Job",
-    metadata: { name, namespace: NAMESPACE, labels: { app: "alert-agent-job", "alert-agent/fingerprint": fp }, ownerReferences: await ownerReferences() },
-    spec: {
-      backoffLimit: 0, activeDeadlineSeconds: DEADLINE_S, ttlSecondsAfterFinished: 86400,
-      template: {
-        metadata: { labels: { app: "alert-agent-job" } },
-        spec: {
-          restartPolicy: "Never", serviceAccountName: JOB_SA,
-          volumes: [{ name: "opencode-oidc", projected: { sources: [{ serviceAccountToken: { audience: "https://opencode.ai/console", expirationSeconds: 3600, path: "token" } }] } }],
-          containers: [{
-            name: "agent", image: JOB_IMAGE, command: ["/job/entrypoint.sh"], imagePullPolicy: "Always",
-            env: [
-              { name: "ALERT_JSON", value: alertJson }, { name: "JOB_NAME", value: name },
-              { name: "OPENCODE_CLIENT_ID", value: OPENCODE_CLIENT_ID },
-              ...(OPENCODE_MODEL ? [{ name: "OPENCODE_MODEL", value: OPENCODE_MODEL }] : []),
-            ],
-            volumeMounts: [{ name: "opencode-oidc", mountPath: "/var/run/secrets/opencode", readOnly: true }],
-            envFrom: [{ secretRef: { name: JOB_SECRET } }],
-            resources: { requests: { cpu: "200m", memory: "512Mi" }, limits: { cpu: "1", memory: "2Gi" } },
-          }],
-        },
-      },
-    },
+  await k8s("POST", CR_PATH(NAMESPACE), {
+    apiVersion: `${GROUP}/${VERSION}`, kind: "AlertInvestigation",
+    metadata: { name, namespace: NAMESPACE, labels: { "alert-agent/fingerprint": fp }, ownerReferences: await ownerReferences() },
+    spec: { alertname, fingerprint: fp, alertJson },
   });
-  await notify(`🔎 alert-agent: 調査を開始しました: ${alertname} (job ${name})`);
+  await notify(`🔎 alert-agent: 調査を開始しました: ${alertname} (${name})`);
   return { created: name };
 }
 
