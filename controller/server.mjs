@@ -19,6 +19,11 @@ const MAX_PER_DAY = Number(env("MAX_PER_DAY", "10"));
 const QUEUE_TTL_S = Number(env("QUEUE_TTL_SECONDS", "86400")); // Pending longer than this -> Expired (dead letter)
 const DISCORD_WEBHOOK_URL = env("DISCORD_WEBHOOK_URL", "");
 const RETENTION_S = Number(env("CR_RETENTION_SECONDS", "604800"));
+// Argo CD can't follow ownerReferences across namespaces, so Jobs (and their Pods, via the
+// Job's own ownerReference) would be invisible in the app tree. When set, Jobs carry the app's
+// tracking-id so they show up under it; IgnoreExtraneous keeps them from making the app
+// OutOfSync and Prune=false keeps Argo from ever deleting them.
+const ARGO_APP_NAME = env("ARGO_APP_NAME", "");
 
 async function notify(text) {
   if (!DISCORD_WEBHOOK_URL) return;
@@ -42,7 +47,14 @@ function jobFor(cr) {
   const name = cr.metadata.name;
   return {
     apiVersion: "batch/v1", kind: "Job",
-    metadata: { name, namespace: WORKER_NAMESPACE, labels: { app: "alert-agent-job", "alert-agent/investigation": name } },
+    metadata: {
+      name, namespace: WORKER_NAMESPACE, labels: { app: "alert-agent-job", "alert-agent/investigation": name },
+      ...(ARGO_APP_NAME && { annotations: {
+        "argocd.argoproj.io/tracking-id": `${ARGO_APP_NAME}:batch/Job:${WORKER_NAMESPACE}/${name}`,
+        "argocd.argoproj.io/compare-options": "IgnoreExtraneous",
+        "argocd.argoproj.io/sync-options": "Prune=false",
+      } }),
+    },
     spec: {
       backoffLimit: 0, activeDeadlineSeconds: DEADLINE_S, ttlSecondsAfterFinished: 86400,
       template: {
