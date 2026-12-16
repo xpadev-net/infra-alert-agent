@@ -6,7 +6,7 @@ set -euo pipefail
 : "${GITHUB_TOKEN:?}" "${ALERT_JSON:?}" "${JOB_NAME:?}"
 REPO="${TARGET_REPO:-xpadev-net/infra}"
 BASE="${TARGET_BASE_BRANCH:-master}"
-MODEL="${OPENCODE_MODEL:-opencode-go/deepseek-v4.1-flash-1214}"
+MODEL="${OPENCODE_MODEL:-opencode-go/deepseek-v4.1-flash}"
 ALERTNAME="$(jq -r '.alertname' <<<"$ALERT_JSON")"
 BRANCH="claude/alert-${JOB_NAME}"
 
