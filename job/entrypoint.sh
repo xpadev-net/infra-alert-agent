@@ -18,7 +18,7 @@ REPORT_FALLBACK_BRANCH="${REPORT_FALLBACK_BRANCH:-alert-reports}"   # orphan bra
 # Prints the report URL on stdout. Never fails the Job.
 publish_report() {
   local file="$1" day path dir
-  day="$(date -u +%F)"; path="reports/${day}/${ALERTNAME}-${JOB_NAME}.md"
+  day="$(date -u +%F)"; path="reports/${day}/$(tr -c "A-Za-z0-9._-" "-" <<<"${ALERTNAME}" | sed "s/--*/-/g;s/^-//;s/-$//")-${JOB_NAME}.md"
   dir="$(mktemp -d)"
   (
     set -e; cd "$dir"
@@ -105,6 +105,6 @@ REPORT=/work/final-report.md
   echo; echo "## Alert"; echo '```json'; jq . <<<"$ALERT_JSON"; echo '```'
 } > "$REPORT"
 REPORT_URL="$(publish_report "$REPORT")"
-SUMMARY="$(sed -n '1,/^## /{/^#/d;/^-/d;/^$/d;p}' /work/report.md 2>/dev/null | head -c 300)"
+SUMMARY="$(grep -v '^[#`-]' /work/report.md 2>/dev/null | grep -v '^[[:space:]]*$' | head -n3 | tr '\n' ' ' | head -c 300)"
 finish "$(jq -nc --arg r "$REPORT_URL" --arg p "$PR_URL" --arg s "$SUMMARY" --arg rc "$AGENT_RC" '{reportUrl:$r, prUrl:$p, summary:$s, agentExit:$rc}')"
 echo "report: ${REPORT_URL:-<publish failed>} pr: ${PR_URL:-none}"
