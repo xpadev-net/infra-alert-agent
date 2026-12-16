@@ -34,6 +34,11 @@ git config user.email "alert-agent@users.noreply.github.com"
 git checkout -b "$BRANCH" "origin/${BASE}"
 
 jq -n --arg k "$OPENCODE_API_KEY" '{"opencode-go": {type: "api", key: $k}}' > "$HOME/.local/share/opencode/auth.json"
+# Preflight: does the (exchanged) token work on the Go endpoint, and is the model listed?
+MODEL_ID="${MODEL#opencode-go/}"
+MODELS_HTTP="$(curl -sS --connect-timeout 5 --max-time 15 -o /work/models.json -w '%{http_code}' -H "Authorization: Bearer ${OPENCODE_API_KEY}" https://opencode.ai/inference/go/v1/models || true)"
+echo "preflight: GET /inference/go/v1/models -> HTTP ${MODELS_HTTP}; model '${MODEL_ID}' listed: $(jq -r --arg m "$MODEL_ID" '[.data[]?.id] | index($m) != null' /work/models.json 2>/dev/null || echo unknown)"
+echo "available models: $(jq -r '[.data[]?.id] | join(", ")' /work/models.json 2>/dev/null | head -c 600)"
 export OPENCODE_CONFIG_CONTENT="$(jq -n --arg m "$MODEL" '{"$schema":"https://opencode.ai/config.json", model:$m, autoupdate:false, share:"disabled", permission:{edit:"allow", bash:"allow", webfetch:"deny"}}')"
 
 PROMPT="$(sed "s|__ALERT_JSON__|$(jq -c . <<<"$ALERT_JSON" | sed 's/[&|\\]/\\&/g')|" /job/prompt.md)"
@@ -41,10 +46,10 @@ PROMPT="$(sed "s|__ALERT_JSON__|$(jq -c . <<<"$ALERT_JSON" | sed 's/[&|\\]/\\&/g
 # Strip every secret from the agent's environment.
 set +e
 env -u GITHUB_TOKEN -u OPENCODE_API_KEY -u OPENCODE_CLIENT_ID -u DISCORD_WEBHOOK_URL -u ALERT_JSON \
-  timeout 1200 opencode run "$PROMPT" > /work/agent.log 2>&1
+  timeout 1200 opencode run --print-logs --log-level DEBUG --model "$MODEL" "$PROMPT" > /work/agent.log 2>&1
 AGENT_RC=$?
 set -e
-echo "agent exit code: $AGENT_RC"; tail -n 40 /work/agent.log || true
+echo "agent exit code: $AGENT_RC"; tail -n 80 /work/agent.log || true
 
 if [ -n "$(git status --porcelain)" ]; then
   TITLE="$(head -n1 /work/pr.md 2>/dev/null | sed 's/^# *//')"; : "${TITLE:=Fix: ${ALERTNAME}}"
