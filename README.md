@@ -9,3 +9,12 @@ Grafana alert → in-cluster dispatcher → `AlertInvestigation` CR → controll
 
 Env/secrets (Job secret `alert-agent-job`): `OPENCODE_API_KEY`, `GITHUB_TOKEN` (fine-grained, infra only: contents+pull requests write), `DISCORD_WEBHOOK_URL`.
 Model is `OPENCODE_MODEL` (set on the controller, passed to Jobs; default `opencode-go/deepseek-v4.1-flash`; verify against `/inference/go/v1/models`).
+
+## CRD
+
+`deploy/crd` is a kustomize base for the `AlertInvestigation` CRD. Consume it from the manifests repo pinned to a commit so the CRD and the controller image stay in step:
+
+```yaml
+resources:
+  - github.com/xpadev-net/infra-alert-agent//deploy/crd?ref=<commit-sha>
+```

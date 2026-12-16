@@ -1,0 +1,42 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: alertinvestigations.alertagent.xpa.dev
+spec:
+  group: alertagent.xpa.dev
+  scope: Namespaced
+  names:
+    kind: AlertInvestigation
+    plural: alertinvestigations
+    singular: alertinvestigation
+    shortNames: [ainv]
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      subresources:
+        status: {}
+      additionalPrinterColumns:
+        - { name: Alert, type: string, jsonPath: .spec.alertname }
+        - { name: Phase, type: string, jsonPath: .status.phase }
+        - { name: Job, type: string, jsonPath: .status.jobName }
+        - { name: Age, type: date, jsonPath: .metadata.creationTimestamp }
+      schema:
+        openAPIV3Schema:
+          type: object
+          properties:
+            spec:
+              type: object
+              required: [alertname, fingerprint, alertJson]
+              properties:
+                alertname: { type: string }
+                fingerprint: { type: string }
+                alertJson: { type: string, maxLength: 9000 }
+            status:
+              type: object
+              properties:
+                phase: { type: string, enum: [Pending, Running, Succeeded, Failed] }
+                jobName: { type: string }
+                message: { type: string }
+                startedAt: { type: string }
+                finishedAt: { type: string }
