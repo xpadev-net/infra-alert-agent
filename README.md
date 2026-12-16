@@ -20,4 +20,4 @@ resources:
 ```
 
 ## Reports
-Each investigation publishes its full report as `reports/YYYY-MM-DD/<alert>-<job>.md` on the orphan branch `alert-reports` of the target repo (override with `REPORT_BRANCH`). The Job passes `{reportUrl, prUrl, summary}` to the controller via its termination message, which lands in the CR `status`. There is no Discord notification; the draft fix PR (if any) is separate.
+Each investigation publishes its full report as `reports/YYYY-MM-DD/<alert>-<job>.md` on the base branch of the target repo (`[skip ci]`; falls back to the orphan branch `alert-reports` if the push is rejected; override with `REPORT_BRANCH`). The Job passes `{reportUrl, prUrl, summary}` to the controller via its termination message, which lands in the CR `status`. There is no Discord notification; the draft fix PR (if any) is separate.

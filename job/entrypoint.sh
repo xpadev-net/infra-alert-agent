@@ -10,9 +10,11 @@ MODEL="${OPENCODE_MODEL:-opencode-go/deepseek-v4.1-flash}"
 ALERTNAME="$(jq -r '.alertname' <<<"$ALERT_JSON")"
 BRANCH="claude/alert-${JOB_NAME}"
 
-REPORT_BRANCH="${REPORT_BRANCH:-alert-reports}"
+REPORT_BRANCH="${REPORT_BRANCH:-$BASE}"      # reports are committed straight to the base branch
+REPORT_FALLBACK_BRANCH="${REPORT_FALLBACK_BRANCH:-alert-reports}"   # orphan branch if the base branch rejects the push
 
-# Publish the full report as a file on an orphan branch of the target repo (no PR, no size limit).
+# Publish the full report as a file committed directly to the base branch (no PR, no size limit).
+# The commit message carries [skip ci]; the infra workflows are also path-filtered, so reports/ triggers nothing.
 # Prints the report URL on stdout. Never fails the Job.
 publish_report() {
   local file="$1" day path dir
@@ -22,15 +24,18 @@ publish_report() {
     set -e; cd "$dir"
     git init -q; git config user.name "alert-agent"; git config user.email "alert-agent@users.noreply.github.com"
     git remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${REPO}.git"
-    for i in 1 2 3; do
-      if git fetch -q --depth=1 origin "$REPORT_BRANCH" 2>/dev/null; then git checkout -q -B "$REPORT_BRANCH" FETCH_HEAD; else git checkout -q --orphan "$REPORT_BRANCH"; fi
-      mkdir -p "$(dirname "$path")"; cp "$file" "$path"
-      git add -A && git commit -q -m "report: ${ALERTNAME} (${JOB_NAME})"
-      git push -q origin "$REPORT_BRANCH" && break
-      sleep 2
+    for br in "$REPORT_BRANCH" "$REPORT_FALLBACK_BRANCH"; do
+      for i in 1 2 3; do
+        if git fetch -q --depth=1 origin "$br" 2>/dev/null; then git checkout -q -B "$br" FETCH_HEAD; else git checkout -q --orphan "$br"; git rm -rfq . 2>/dev/null || true; fi
+        mkdir -p "$(dirname "$path")"; cp "$file" "$path"
+        git add -A && git commit -q -m "report: ${ALERTNAME} (${JOB_NAME}) [skip ci]"
+        if git push -q origin "$br"; then echo "$br" > "$dir.branch"; break 2; fi
+        sleep 2
+      done
     done
+    [ -f "$dir.branch" ]
   ) >&2 || { echo ""; return 0; }
-  echo "https://github.com/${REPO}/blob/${REPORT_BRANCH}/${path}"
+  echo "https://github.com/${REPO}/blob/$(cat "$dir.branch")/${path}"
 }
 
 finish() { # $1 = JSON for the controller (read from the termination message)
