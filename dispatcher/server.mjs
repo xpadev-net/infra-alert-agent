@@ -20,6 +20,7 @@ const OPENCODE_API_KEY = env("OPENCODE_API_KEY", ""); // optional fallback; OIDC
 const OPENCODE_CLIENT_ID = env("OPENCODE_CLIENT_ID", ""); // OpenCode service account (custom OIDC) client id, not a secret
 const OIDC_TOKEN_FILE = env("OIDC_TOKEN_FILE", "/var/run/secrets/opencode/token");
 const DISCORD_WEBHOOK_URL = env("DISCORD_WEBHOOK_URL", "");
+const OWNER_DEPLOYMENT = env("DISPATCHER_DEPLOYMENT", "alert-agent-dispatcher");
 
 const K8S = "https://kubernetes.default.svc";
 const token = () => fs.readFileSync("/var/run/secrets/kubernetes.io/serviceaccount/token", "utf8");
@@ -100,6 +101,20 @@ async function usageOk() {
   } catch (e) { log("usage check failed", { err: String(e) }); return true; }
 }
 
+// Jobs are created at runtime, so Argo CD doesn't track them. Owning them by the
+// (Argo-managed) dispatcher Deployment makes them show up under it in the Argo CD tree
+// without becoming tracked/prunable resources.
+let ownerRef;
+async function ownerReferences() {
+  if (ownerRef === undefined) {
+    try {
+      const d = await k8s("GET", `/apis/apps/v1/namespaces/${NAMESPACE}/deployments/${OWNER_DEPLOYMENT}`);
+      ownerRef = [{ apiVersion: "apps/v1", kind: "Deployment", name: d.metadata.name, uid: d.metadata.uid }];
+    } catch (e) { log("owner lookup failed", { err: String(e) }); return undefined; }
+  }
+  return ownerRef;
+}
+
 async function listJobs(selector) {
   const q = selector ? `?labelSelector=${encodeURIComponent(selector)}` : "";
   return (await k8s("GET", `/apis/batch/v1/namespaces/${NAMESPACE}/jobs${q}`)).items || [];
@@ -124,7 +139,7 @@ async function handleAlert(a) {
   const alertJson = JSON.stringify({ alertname, status: a.status, labels, annotations: a.annotations, startsAt: a.startsAt, generatorURL: a.generatorURL, valueString: a.valueString }).slice(0, 8000);
   await k8s("POST", `/apis/batch/v1/namespaces/${NAMESPACE}/jobs`, {
     apiVersion: "batch/v1", kind: "Job",
-    metadata: { name, namespace: NAMESPACE, labels: { app: "alert-agent-job", "alert-agent/fingerprint": fp } },
+    metadata: { name, namespace: NAMESPACE, labels: { app: "alert-agent-job", "alert-agent/fingerprint": fp }, ownerReferences: await ownerReferences() },
     spec: {
       backoffLimit: 0, activeDeadlineSeconds: DEADLINE_S, ttlSecondsAfterFinished: 86400,
       template: {
