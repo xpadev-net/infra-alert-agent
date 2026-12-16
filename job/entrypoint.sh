@@ -46,10 +46,10 @@ PROMPT="$(sed "s|__ALERT_JSON__|$(jq -c . <<<"$ALERT_JSON" | sed 's/[&|\\]/\\&/g
 # Strip every secret from the agent's environment.
 set +e
 env -u GITHUB_TOKEN -u OPENCODE_API_KEY -u OPENCODE_CLIENT_ID -u DISCORD_WEBHOOK_URL -u ALERT_JSON \
-  timeout 1200 opencode run --print-logs --log-level DEBUG --model "$MODEL" "$PROMPT" > /work/agent.log 2>&1
-AGENT_RC=$?
+  timeout 1200 opencode run --print-logs --log-level "${OPENCODE_LOG_LEVEL:-INFO}" --model "$MODEL" "$PROMPT" 2>&1 | tee /work/agent.log
+AGENT_RC=${PIPESTATUS[0]}
 set -e
-echo "agent exit code: $AGENT_RC"; tail -n 80 /work/agent.log || true
+echo "agent exit code: $AGENT_RC"
 
 if [ -n "$(git status --porcelain)" ]; then
   TITLE="$(head -n1 /work/pr.md 2>/dev/null | sed 's/^# *//')"; : "${TITLE:=Fix: ${ALERTNAME}}"
