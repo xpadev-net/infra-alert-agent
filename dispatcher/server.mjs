@@ -10,7 +10,6 @@ const NAMESPACE = env("NAMESPACE", "alert-agent"); // where AlertInvestigation C
 const SHARED_SECRET = env("WEBHOOK_SECRET", "");
 const ALLOWED_ALERTS = env("ALLOWED_ALERTS", "Kubernetes Job failed").split(",").map((s) => s.trim()).filter(Boolean);
 const COOLDOWN_S = Number(env("COOLDOWN_SECONDS", "21600"));
-const DISCORD_WEBHOOK_URL = env("DISCORD_WEBHOOK_URL", "");
 const OWNER_DEPLOYMENT = env("DISPATCHER_DEPLOYMENT", "alert-agent-dispatcher");
 
 const slug = (s) => s.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 30) || "alert";
@@ -23,12 +22,6 @@ function authorized(req) {
   return want.length > 0 && given.length === want.length && crypto.timingSafeEqual(given, want);
 }
 
-async function notify(text) {
-  if (!DISCORD_WEBHOOK_URL) return;
-  try {
-    await fetch(DISCORD_WEBHOOK_URL, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ content: text.slice(0, 1900) }) });
-  } catch (e) { log("discord failed", { err: String(e) }); }
-}
 
 // CRs are created at runtime, so Argo CD doesn't track them. Owning them by the (Argo-managed, cluster-scoped)
 // CRD makes them show up in the Argo CD tree (CRD -> CR -> Job -> Pod) without becoming tracked/prunable.
@@ -70,7 +63,6 @@ async function handleAlert(a) {
     metadata: { name, labels: { "alert-agent/fingerprint": fp }, ownerReferences: await ownerReferences() },
     spec: { alertname, fingerprint: fp, alertJson },
   });
-  await notify(`🔎 alert-agent: 調査をキューに追加しました: ${alertname} (${name})`);
   return { created: name };
 }
 

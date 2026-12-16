@@ -20,6 +20,7 @@ spec:
         - { name: Alert, type: string, jsonPath: .spec.alertname }
         - { name: Phase, type: string, jsonPath: .status.phase }
         - { name: Job, type: string, jsonPath: .status.jobName }
+        - { name: Report, type: string, jsonPath: .status.reportUrl, priority: 1 }
         - { name: Age, type: date, jsonPath: .metadata.creationTimestamp }
       schema:
         openAPIV3Schema:
@@ -41,3 +42,6 @@ spec:
                 message: { type: string }
                 startedAt: { type: string }
                 finishedAt: { type: string }
+                reportUrl: { type: string }
+                prUrl: { type: string }
+                summary: { type: string }
