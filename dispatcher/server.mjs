@@ -16,7 +16,9 @@ const JOB_IMAGE = env("JOB_IMAGE", "ghcr.io/xpadev-net/infra-alert-agent:latest"
 const JOB_SA = env("JOB_SERVICE_ACCOUNT", "alert-agent-job");
 const JOB_SECRET = env("JOB_SECRET_NAME", "alert-agent-job");
 const DEADLINE_S = Number(env("JOB_DEADLINE_SECONDS", "1500"));
-const OPENCODE_API_KEY = env("OPENCODE_API_KEY", "");
+const OPENCODE_API_KEY = env("OPENCODE_API_KEY", ""); // optional fallback; OIDC is preferred
+const OPENCODE_CLIENT_ID = env("OPENCODE_CLIENT_ID", ""); // OpenCode service account (custom OIDC) client id, not a secret
+const OIDC_TOKEN_FILE = env("OIDC_TOKEN_FILE", "/var/run/secrets/opencode/token");
 const DISCORD_WEBHOOK_URL = env("DISCORD_WEBHOOK_URL", "");
 
 const K8S = "https://kubernetes.default.svc";
@@ -53,12 +55,37 @@ async function notify(text) {
   } catch (e) { log("discord failed", { err: String(e) }); }
 }
 
+// Exchange the projected ServiceAccount token (audience https://opencode.ai/console)
+// for a short-lived OpenCode access token (RFC 8693 token exchange).
+let cached = { token: "", exp: 0 };
+async function opencodeToken() {
+  if (OPENCODE_API_KEY) return OPENCODE_API_KEY;
+  if (!OPENCODE_CLIENT_ID) return "";
+  if (cached.token && Date.now() < cached.exp) return cached.token;
+  const subject = fs.readFileSync(OIDC_TOKEN_FILE, "utf8").trim();
+  const res = await fetch("https://opencode.ai/console/auth/oauth/token", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      grant_type: "urn:ietf:params:oauth:grant-type:token-exchange",
+      subject_token_type: "urn:ietf:params:oauth:token-type:jwt",
+      client_id: OPENCODE_CLIENT_ID,
+      subject_token: subject,
+    }),
+  });
+  if (!res.ok) throw new Error(`token exchange failed: ${res.status}`);
+  const j = await res.json();
+  cached = { token: j.access_token, exp: Date.now() + Math.max(30, (j.expires_in ?? 300) - 30) * 1000 };
+  return cached.token;
+}
+
 // OpenCode Go usage meters (rolling / weekly / monthly). The exact response schema is
 // not documented in detail, so parse defensively and fail open (but log).
 async function usageOk() {
-  if (!OPENCODE_API_KEY) return true;
   try {
-    const res = await fetch("https://opencode.ai/inference/go/v1/usage", { headers: { Authorization: `Bearer ${OPENCODE_API_KEY}` } });
+    const key = await opencodeToken();
+    if (!key) return true;
+    const res = await fetch("https://opencode.ai/inference/go/v1/usage", { headers: { Authorization: `Bearer ${key}` } });
     if (!res.ok) { log("usage check http error", { status: res.status }); return true; }
     const j = await res.json();
     const percents = [];
@@ -104,9 +131,14 @@ async function handleAlert(a) {
         metadata: { labels: { app: "alert-agent-job" } },
         spec: {
           restartPolicy: "Never", serviceAccountName: JOB_SA,
+          volumes: [{ name: "opencode-oidc", projected: { sources: [{ serviceAccountToken: { audience: "https://opencode.ai/console", expirationSeconds: 3600, path: "token" } }] } }],
           containers: [{
             name: "agent", image: JOB_IMAGE, imagePullPolicy: "Always",
-            env: [{ name: "ALERT_JSON", value: alertJson }, { name: "JOB_NAME", value: name }],
+            env: [
+              { name: "ALERT_JSON", value: alertJson }, { name: "JOB_NAME", value: name },
+              { name: "OPENCODE_CLIENT_ID", value: OPENCODE_CLIENT_ID },
+            ],
+            volumeMounts: [{ name: "opencode-oidc", mountPath: "/var/run/secrets/opencode", readOnly: true }],
             envFrom: [{ secretRef: { name: JOB_SECRET } }],
             resources: { requests: { cpu: "200m", memory: "512Mi" }, limits: { cpu: "1", memory: "2Gi" } },
           }],

@@ -3,7 +3,7 @@
 # this wrapper (not the model) holds the GitHub token and does push + PR.
 set -euo pipefail
 
-: "${OPENCODE_API_KEY:?}" "${GITHUB_TOKEN:?}" "${ALERT_JSON:?}" "${JOB_NAME:?}"
+: "${GITHUB_TOKEN:?}" "${ALERT_JSON:?}" "${JOB_NAME:?}"
 REPO="${TARGET_REPO:-xpadev-net/infra}"
 BASE="${TARGET_BASE_BRANCH:-master}"
 MODEL="${OPENCODE_MODEL:-opencode-go/deepseek-v4.1-flash-1214}"
@@ -15,6 +15,17 @@ post_discord() {
   jq -n --arg c "$1" '{content: ($c[0:1900])}' | curl -fsS -H 'Content-Type: application/json' -d @- "$DISCORD_WEBHOOK_URL" >/dev/null || true
 }
 
+# OpenCode credentials: exchange the projected ServiceAccount token (OIDC) unless a static key is given.
+if [ -z "${OPENCODE_API_KEY:-}" ]; then
+  : "${OPENCODE_CLIENT_ID:?OPENCODE_CLIENT_ID or OPENCODE_API_KEY required}"
+  EX="$(curl -sS --fail-with-body https://opencode.ai/console/auth/oauth/token \
+    -d grant_type=urn:ietf:params:oauth:grant-type:token-exchange \
+    -d subject_token_type=urn:ietf:params:oauth:token-type:jwt \
+    -d client_id="$OPENCODE_CLIENT_ID" \
+    --data-urlencode subject_token@/var/run/secrets/opencode/token)" || { echo "token exchange failed: $EX" >&2; exit 1; }
+  OPENCODE_API_KEY="$(jq -er .access_token <<<"$EX")"
+  echo "opencode token exchanged (expires_in=$(jq -r .expires_in <<<"$EX"))"
+fi
 mkdir -p /work "$HOME/.local/share/opencode"
 git clone --depth 50 "https://x-access-token:${GITHUB_TOKEN}@github.com/${REPO}.git" /work/repo
 cd /work/repo
@@ -29,7 +40,7 @@ PROMPT="$(sed "s|__ALERT_JSON__|$(jq -c . <<<"$ALERT_JSON" | sed 's/[&|\\]/\\&/g
 
 # Strip every secret from the agent's environment.
 set +e
-env -u GITHUB_TOKEN -u OPENCODE_API_KEY -u DISCORD_WEBHOOK_URL -u ALERT_JSON \
+env -u GITHUB_TOKEN -u OPENCODE_API_KEY -u OPENCODE_CLIENT_ID -u DISCORD_WEBHOOK_URL -u ALERT_JSON \
   timeout 1200 opencode run "$PROMPT" > /work/agent.log 2>&1
 AGENT_RC=$?
 set -e
