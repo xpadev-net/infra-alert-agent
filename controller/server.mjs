@@ -34,7 +34,7 @@ async function usageAllows() {
   return usageCache.ok;
 }
 
-const crPath = (name) => `${CR_PATH(NAMESPACE)}/${name}`;
+const crPath = (name) => `${CR_PATH()}/${name}`;
 const jobsPath = `/apis/batch/v1/namespaces/${WORKER_NAMESPACE}/jobs`;
 const setStatus = (name, status) => mergePatch(`${crPath(name)}/status`, { status });
 
@@ -42,7 +42,8 @@ function jobFor(cr) {
   const name = cr.metadata.name;
   return {
     apiVersion: "batch/v1", kind: "Job",
-    metadata: { name, namespace: WORKER_NAMESPACE, labels: { app: "alert-agent-job", "alert-agent/investigation": name } },
+    metadata: { name, namespace: WORKER_NAMESPACE, labels: { app: "alert-agent-job", "alert-agent/investigation": name },
+      ownerReferences: [{ apiVersion: `${GROUP}/${VERSION}`, kind: "AlertInvestigation", name, uid: cr.metadata.uid }] },
     spec: {
       backoffLimit: 0, activeDeadlineSeconds: DEADLINE_S, ttlSecondsAfterFinished: 86400,
       template: {
@@ -124,11 +125,11 @@ async function schedule(items) {
 }
 
 async function tick() {
-  const items = (await k8s("GET", CR_PATH(NAMESPACE))).items || [];
+  const items = (await k8s("GET", CR_PATH())).items || [];
   for (const cr of items) {
     try { await reconcile(cr); } catch (e) { log("reconcile failed", { name: cr.metadata.name, err: String(e) }); }
   }
-  const fresh = (await k8s("GET", CR_PATH(NAMESPACE))).items || [];
+  const fresh = (await k8s("GET", CR_PATH())).items || [];
   try { await schedule(fresh); } catch (e) { log("schedule failed", { err: String(e) }); }
 }
 
