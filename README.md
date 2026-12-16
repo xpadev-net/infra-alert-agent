@@ -2,8 +2,8 @@
 
 Grafana alert → in-cluster dispatcher → `AlertInvestigation` CR → controller → Kubernetes Job (in a separate worker namespace) running [OpenCode](https://opencode.ai) (OpenCode Go quota) → draft PR against `xpadev-net/infra`.
 
-- `dispatcher/server.mjs`: validates the Grafana webhook (Bearer secret), allowlists alerts, de-duplicates (cooldown per fingerprint), enforces concurrency/daily caps and the OpenCode Go usage meter, then creates an `AlertInvestigation` custom resource (it has no permission to create Jobs).
-- `controller/server.mjs`: reconciles those CRs into Jobs in the worker namespace (`WORKER_NAMESPACE`) and mirrors Job results into the CR `status`; old CRs are garbage-collected.
+- `dispatcher/server.mjs`: validates the Grafana webhook (Bearer secret), allowlists alerts, de-duplicates (cooldown per fingerprint), then creates an `AlertInvestigation` custom resource (it has no permission to create Jobs).
+- `controller/server.mjs`: a FIFO queue. It starts Pending CRs oldest-first as Jobs in the worker namespace (`WORKER_NAMESPACE`) while the concurrency cap, daily cap and OpenCode Go usage meter allow it; otherwise they stay Pending (nothing is dropped). Pending longer than `QUEUE_TTL_SECONDS` becomes `Expired`; failed runs stay as `Failed` CRs (the dead-letter list, `kubectl get ainv`) until garbage-collected.
 - `job/entrypoint.sh`: clones infra, runs `opencode run` with a read-only kubeconfig (ServiceAccount) and **no** GitHub token in the agent's environment; the wrapper pushes a `claude/alert-*` branch and opens a **draft** PR. Never merges.
 - Manifests live in `xpadev-net/infra` (ArgoCD). This repo is public: no secrets here.
 
