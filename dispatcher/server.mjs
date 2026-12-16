@@ -100,6 +100,11 @@ async function listInvestigations() {
 }
 const isActive = (c) => !["Succeeded", "Failed"].includes(c.status?.phase);
 
+// Concurrent webhook deliveries (Grafana retries/duplicates) must not race the
+// list-then-create checks, or MAX_CONCURRENT / cooldown can be bypassed.
+let queue = Promise.resolve();
+const serialized = (fn) => { const run = queue.then(fn, fn); queue = run.catch(() => {}); return run; };
+
 async function handleAlert(a) {
   const labels = a.labels || {};
   const alertname = labels.alertname || "unknown";
@@ -138,7 +143,7 @@ http.createServer(async (req, res) => {
     const results = [];
     for (const a of payload.alerts || []) {
       if (a.status !== "firing") continue;
-      try { results.push(await handleAlert(a)); } catch (e) { log("alert failed", { err: String(e) }); results.push({ error: String(e) }); }
+      try { results.push(await serialized(() => handleAlert(a))); } catch (e) { log("alert failed", { err: String(e) }); results.push({ error: String(e) }); }
     }
     log("webhook handled", { results });
     send(200, { results });
