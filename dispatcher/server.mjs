@@ -18,6 +18,7 @@ const JOB_SECRET = env("JOB_SECRET_NAME", "alert-agent-job");
 const DEADLINE_S = Number(env("JOB_DEADLINE_SECONDS", "1500"));
 const OPENCODE_API_KEY = env("OPENCODE_API_KEY", ""); // optional fallback; OIDC is preferred
 const OPENCODE_CLIENT_ID = env("OPENCODE_CLIENT_ID", ""); // OpenCode service account (custom OIDC) client id, not a secret
+const OPENCODE_MODEL = env("OPENCODE_MODEL", ""); // empty = entrypoint default
 const OIDC_TOKEN_FILE = env("OIDC_TOKEN_FILE", "/var/run/secrets/opencode/token");
 const DISCORD_WEBHOOK_URL = env("DISCORD_WEBHOOK_URL", "");
 const OWNER_DEPLOYMENT = env("DISPATCHER_DEPLOYMENT", "alert-agent-dispatcher");
@@ -152,6 +153,7 @@ async function handleAlert(a) {
             env: [
               { name: "ALERT_JSON", value: alertJson }, { name: "JOB_NAME", value: name },
               { name: "OPENCODE_CLIENT_ID", value: OPENCODE_CLIENT_ID },
+              ...(OPENCODE_MODEL ? [{ name: "OPENCODE_MODEL", value: OPENCODE_MODEL }] : []),
             ],
             volumeMounts: [{ name: "opencode-oidc", mountPath: "/var/run/secrets/opencode", readOnly: true }],
             envFrom: [{ secretRef: { name: JOB_SECRET } }],

@@ -7,4 +7,4 @@ Grafana alert → in-cluster dispatcher → Kubernetes Job running [OpenCode](ht
 - Manifests live in `xpadev-net/infra` (ArgoCD). This repo is public: no secrets here.
 
 Env/secrets (Job secret `alert-agent-job`): `OPENCODE_API_KEY`, `GITHUB_TOKEN` (fine-grained, infra only: contents+pull requests write), `DISCORD_WEBHOOK_URL`.
-Model is `OPENCODE_MODEL` (default `opencode-go/deepseek-v4.1-flash-1214`; verify against `/inference/go/v1/models`).
+Model is `OPENCODE_MODEL` (set on the dispatcher, passed to Jobs; default `opencode-go/deepseek-v4.1-flash`; verify against `/inference/go/v1/models`).
