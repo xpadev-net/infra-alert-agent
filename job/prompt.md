@@ -5,6 +5,11 @@
 __ALERT_JSON__
 ```
 
+## 既存のオープンPR(重複させない)
+__OPEN_PRS__
+
+上記に同じ原因・同じファイルへの修正がすでにあれば、新しい修正は作らず、`/work/report.md` に「既存PR #N と同じ」と書くだけにする。
+
 ## やること
 1. 原因を調査する。使えるもの: `kubectl`(読み取り専用), `curl`(Prometheus: http://prometheus-operated.monitoring.svc.cluster.local:9090, Loki: http://osk-loki-chart-gateway.loki.svc.cluster.local), リポジトリ内のマニフェスト。
 2. 原因がリポジトリのマニフェストで直せる場合のみ、作業ツリーのファイルを最小限に編集する。
