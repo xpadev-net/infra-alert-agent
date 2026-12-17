@@ -73,7 +73,7 @@ echo "preflight: GET /inference/go/v1/models -> HTTP ${MODELS_HTTP}; model '${MO
 echo "available models: $(jq -r '[.data[]?.id] | join(", ")' /work/models.json 2>/dev/null | head -c 600)"
 export OPENCODE_CONFIG_CONTENT="$(jq -n --arg m "$MODEL" '{"$schema":"https://opencode.ai/config.json", model:$m, autoupdate:false, share:"disabled", permission:{edit:"allow", bash:"allow", external_directory:{"/work/*":"allow"}, webfetch:"deny"}}')"
 
-# Open alert-agent PRs (head claude/alert-*): shown to the agent and used for the duplicate guard below.
+# Open alert-agent PRs (head claude/alert-*): shown to the agent, which decides whether its fix duplicates one.
 OPEN_PRS_JSON="$(curl -fsS --connect-timeout 5 --max-time 20 -H "Authorization: Bearer ${GITHUB_TOKEN}" -H 'Accept: application/vnd.github+json' \
   "https://api.github.com/repos/${REPO}/pulls?state=open&per_page=100" 2>/dev/null \
   | jq -c '[.[] | select(.head.ref | startswith("claude/alert-")) | {number, title, url: .html_url}]' 2>/dev/null || echo '[]')"
@@ -82,7 +82,6 @@ OPEN_PRS_TXT=""
 for n in $(jq -r '.[].number' <<<"$OPEN_PRS_JSON"); do
   files="$(curl -fsS --connect-timeout 5 --max-time 20 -H "Authorization: Bearer ${GITHUB_TOKEN}" -H 'Accept: application/vnd.github+json' \
     "https://api.github.com/repos/${REPO}/pulls/${n}/files?per_page=100" 2>/dev/null | jq -r '[.[].filename] | join(", ")' 2>/dev/null || true)"
-  echo "$files" | tr ',' '\n' | sed 's/^ *//' > "/work/pr-files-${n}.txt"
   OPEN_PRS_TXT+="- #${n} $(jq -r --argjson n "$n" '.[]|select(.number==$n)|.title' <<<"$OPEN_PRS_JSON") (files: ${files})"$'\n'
 done
 : "${OPEN_PRS_TXT:=(なし)}"
@@ -99,19 +98,7 @@ AGENT_RC=${PIPESTATUS[0]}
 set -e
 echo "agent exit code: $AGENT_RC"
 
-PR_URL=""; DUP_PR=""
-if [ -n "$(git status --porcelain)" ]; then
-  # Duplicate guard: an open alert-agent PR that already touches one of the changed files wins.
-  git status --porcelain | awk '{print $NF}' | sort -u > /work/changed-files.txt
-  for n in $(jq -r '.[].number' <<<"$OPEN_PRS_JSON"); do
-    if [ -s "/work/pr-files-${n}.txt" ] && grep -qxFf /work/changed-files.txt "/work/pr-files-${n}.txt"; then DUP_PR="$(jq -r --argjson n "$n" '.[]|select(.number==$n)|.url' <<<"$OPEN_PRS_JSON")"; break; fi
-  done
-  if [ -n "$DUP_PR" ]; then
-    echo "duplicate of open PR ${DUP_PR}; not opening a new PR"
-    git diff > /work/proposed.diff || true
-    git checkout -q -- . ; git clean -fdq
-  fi
-fi
+PR_URL=""
 if [ -n "$(git status --porcelain)" ]; then
   TITLE="$(head -n1 /work/pr.md 2>/dev/null | sed 's/^# *//')"; : "${TITLE:=Fix: ${ALERTNAME}}"
   BODY="$(tail -n +2 /work/pr.md 2>/dev/null || echo 'See alert-agent investigation.')"
@@ -131,12 +118,10 @@ REPORT=/work/final-report.md
   echo "# ${ALERTNAME} (${JOB_NAME})"; echo
   echo "- time: $(date -u +%FT%TZ)  agent exit: ${AGENT_RC}"
   [ -n "$PR_URL" ] && echo "- draft PR: ${PR_URL}"
-  [ -n "$DUP_PR" ] && echo "- duplicate of existing open PR: ${DUP_PR} (no new PR opened)"
   echo
   if [ -s /work/report.md ]; then cat /work/report.md
   elif [ -s /work/pr.md ]; then cat /work/pr.md
   else echo "(no conclusion; see agent log)"; fi
-  if [ -s /work/proposed.diff ]; then echo; echo "## Proposed diff (not opened as a PR)"; echo '```diff'; cat /work/proposed.diff; echo '```'; fi
   echo; echo "## Alert"; echo '```json'; jq . <<<"$ALERT_JSON"; echo '```'
 } > "$REPORT"
 REPORT_URL="$(publish_report "$REPORT")"
