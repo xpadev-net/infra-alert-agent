@@ -5,10 +5,10 @@
 __ALERT_JSON__
 ```
 
-## 既存のオープンPR(重複させない)
+## 既存のオープンPR
 __OPEN_PRS__
 
-上記に同じ原因・同じファイルへの修正がすでにあれば、新しい修正は作らず、`/work/report.md` に「既存PR #N と同じ」と書くだけにする。
+上記は参考情報。新しい修正を作るかは、既存PRの内容を見て自分で判断する。既存PRと重複すると判断した場合は、`/work/report.md` にそのPR番号と理由を書く。
 
 ## やること
 1. 原因を調査する。使えるもの: `kubectl`(読み取り専用), `curl`(Prometheus: http://prometheus-operated.monitoring.svc.cluster.local:9090, Loki: http://osk-loki-chart-gateway.loki.svc.cluster.local), リポジトリ内のマニフェスト。
