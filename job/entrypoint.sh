@@ -17,8 +17,9 @@ REPORT_FALLBACK_BRANCH="${REPORT_FALLBACK_BRANCH:-alert-reports}"   # orphan bra
 # The commit message carries [skip ci]; the infra workflows are also path-filtered, so reports/ triggers nothing.
 # Prints the report URL on stdout. Never fails the Job.
 publish_report() {
-  local file="$1" day path dir
-  day="$(date -u +%F)"; path="reports/${day}/$(tr -c "A-Za-z0-9._-" "-" <<<"${ALERTNAME}" | sed "s/--*/-/g;s/^-//;s/-$//")-${JOB_NAME}.md"
+  local file="$1" day time path dir
+  day="$(date -u +%F)"; time="$(date -u +%H%M%S)"
+  path="reports/${day}/${time}-$(tr -c "A-Za-z0-9._-" "-" <<<"${ALERTNAME}" | sed "s/--*/-/g;s/^-//;s/-$//")-${JOB_NAME}.md"
   dir="$(mktemp -d)"
   (
     set -e; cd "$dir"
