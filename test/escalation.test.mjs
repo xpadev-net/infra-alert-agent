@@ -34,12 +34,20 @@ test("only escalations mention", () => {
   assert.deepEqual(parseMention("@everyone"), { text: "", allowed: { parse: [] } });
 });
 
+test("queue message keeps the omitted count within the limit", () => {
+  const long = cr({ message: "waiting: daily cap" });
+  long.spec.alertname = "A".repeat(500);
+  const msg = queueMessage(Array(15).fill(long), parseMention("everyone"));
+  assert.ok(msg.length <= 1900);
+  assert.match(msg, /ほか5件$/);
+});
+
 test("everyone pings only when asked to", async (t) => {
   const mention = parseMention("everyone");
   assert.match(resultMessage(cr({ verdict: "escalate" }), mention), /@everyone/);
   const bodies = [];
-  t.mock.method(globalThis, "fetch", async (_, o) => { bodies.push(JSON.parse(o.body)); return new Response(null, { status: 204 }); });
-  const send = createNotifier({ url: "https://discord.invalid/x", mention });
+  t.mock.method(globalThis, "fetch", async (u, o) => { assert.equal(String(u), "https://discord.invalid/x?thread_id=1&wait=true"); bodies.push(JSON.parse(o.body)); return new Response(null, { status: 204 }); });
+  const send = createNotifier({ url: "https://discord.invalid/x?thread_id=1", mention });
   assert.equal(await send("injected @everyone"), true);
   assert.equal(await send("@everyone", { ping: true }), true);
   assert.deepEqual(bodies.map((b) => b.allowed_mentions), [{ parse: [] }, { parse: ["everyone"] }]);

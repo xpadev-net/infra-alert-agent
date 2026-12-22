@@ -21,7 +21,8 @@ const MAX_PER_DAY = Number(env("MAX_PER_DAY", "10"));
 const QUEUE_TTL_S = Number(env("QUEUE_TTL_SECONDS", "86400")); // Pending longer than this -> Expired (dead letter)
 const QUEUE_ALERT_S = Number(env("QUEUE_ALERT_SECONDS", "3600")); // Pending longer than this -> tell a human
 const MENTION = parseMention(env("ESCALATION_MENTION", "")); // everyone, user:<id> or role:<id>
-const discord = createNotifier({ url: env("DISCORD_WEBHOOK_URL", ""), mention: MENTION });
+const DISCORD_URL = env("DISCORD_WEBHOOK_URL", "");
+const discord = createNotifier({ url: DISCORD_URL, mention: MENTION });
 const RETENTION_S = Number(env("CR_RETENTION_SECONDS", "604800"));
 
 // usageOk() hits the OpenCode API; don't do that on every 10s tick while blocked.
@@ -94,28 +95,31 @@ async function sendOnce(key, content, opts, record) {
   await record();
 }
 
+const undelivered = (cr) => ["escalate", "review_pr"].includes(cr.status?.verdict) && !cr.status.notifiedAt;
+
 async function notify(items) {
   for (const cr of items) {
-    const s = cr.status || {};
-    if (!["escalate", "review_pr"].includes(s.verdict) || s.notifiedAt) continue;
+    if (!undelivered(cr)) continue;
     const name = cr.metadata.name;
-    try { await sendOnce(name, resultMessage(cr, MENTION), { ping: s.verdict === "escalate" }, () => setStatus(name, { notifiedAt: new Date().toISOString() })); }
+    try { await sendOnce(name, resultMessage(cr, MENTION), { ping: cr.status.verdict === "escalate" }, () => setStatus(name, { notifiedAt: new Date().toISOString() })); }
     catch (e) { log("notify failed", { name, err: String(e) }); }
   }
   // Investigations stuck in the queue: one message for all of them.
   const stuck = items.filter((c) => (!c.status?.phase || c.status.phase === "Pending") && !c.status?.queueAlertedAt
-    && !sent.has(`queue/${c.metadata.name}`) && (Date.now() - Date.parse(c.metadata.creationTimestamp)) / 1000 > QUEUE_ALERT_S);
-  if (stuck.length && (await discord(queueMessage(stuck, MENTION), { ping: true }))) {
-    for (const c of stuck) sent.add(`queue/${c.metadata.name}`);
-    for (const c of stuck) {
-      try { await setStatus(c.metadata.name, { queueAlertedAt: new Date().toISOString() }); }
-      catch (e) { log("notify failed", { name: c.metadata.name, err: String(e) }); }
-    }
+    && (Date.now() - Date.parse(c.metadata.creationTimestamp)) / 1000 > QUEUE_ALERT_S);
+  const unsent = stuck.filter((c) => !sent.has(`queue/${c.metadata.name}`));
+  if (unsent.length && (await discord(queueMessage(unsent, MENTION), { ping: true }))) {
+    for (const c of unsent) sent.add(`queue/${c.metadata.name}`);
+  }
+  for (const c of stuck.filter((x) => sent.has(`queue/${x.metadata.name}`))) {
+    try { await setStatus(c.metadata.name, { queueAlertedAt: new Date().toISOString() }); }
+    catch (e) { log("notify failed", { name: c.metadata.name, err: String(e) }); }
   }
 }
 
 // Running CRs follow their Job; terminal CRs (Succeeded / Failed = dead letters /
-// Expired) are kept for inspection and garbage-collected after RETENTION_S.
+// Expired) are kept for inspection and garbage-collected after RETENTION_S, but not
+// before their notification was delivered.
 async function reconcile(cr) {
   const name = cr.metadata.name;
   const phase = cr.status?.phase;
@@ -133,7 +137,7 @@ async function reconcile(cr) {
     }
     return;
   }
-  if (phase && phase !== "Pending" && (Date.now() - Date.parse(cr.metadata.creationTimestamp)) / 1000 > RETENTION_S) {
+  if (phase && phase !== "Pending" && !(DISCORD_URL && undelivered(cr)) && (Date.now() - Date.parse(cr.metadata.creationTimestamp)) / 1000 > RETENTION_S) {
     await k8s("DELETE", crPath(name));
     log("cr deleted", { name });
   }

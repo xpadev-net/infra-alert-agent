@@ -102,7 +102,8 @@ echo "agent exit code: $AGENT_RC"
 # The agent's verdict; null when missing or malformed, which the controller escalates.
 VERDICT="$(jq -ce 'if (.escalate | type) == "boolean" and (.reason | type) == "string"
   then {escalate, reason: .reason[0:250], action: ((.action // "") | tostring)[0:250]} else error("malformed") end' /work/verdict.json 2>/dev/null)" || VERDICT=null
-[ -n "$VERDICT" ] || VERDICT=null
+# A crashed or timed-out agent may have left a stale verdict behind.
+[ -n "$VERDICT" ] && [ "$AGENT_RC" = 0 ] || VERDICT=null
 
 PR_URL=""
 if [ -n "$(git status --porcelain)" ]; then
