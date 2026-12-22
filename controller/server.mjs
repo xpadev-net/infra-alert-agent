@@ -20,7 +20,7 @@ const MAX_CONCURRENT = Number(env("MAX_CONCURRENT", "1"));
 const MAX_PER_DAY = Number(env("MAX_PER_DAY", "10"));
 const QUEUE_TTL_S = Number(env("QUEUE_TTL_SECONDS", "86400")); // Pending longer than this -> Expired (dead letter)
 const QUEUE_ALERT_S = Number(env("QUEUE_ALERT_SECONDS", "3600")); // Pending longer than this -> tell a human
-const MENTION = parseMention(env("ESCALATION_MENTION", "")); // user:<id> or role:<id>
+const MENTION = parseMention(env("ESCALATION_MENTION", "")); // everyone, user:<id> or role:<id>
 const discord = createNotifier({ url: env("DISCORD_WEBHOOK_URL", ""), mention: MENTION });
 const RETENTION_S = Number(env("CR_RETENTION_SECONDS", "604800"));
 
@@ -86,9 +86,9 @@ async function finished(name, phase, message) {
 
 // Sends once, then records it in status. `sent` keeps a failing status write from re-sending every tick.
 const sent = new Set();
-async function sendOnce(key, content, record) {
+async function sendOnce(key, content, opts, record) {
   if (!sent.has(key)) {
-    if (!(await discord(content))) return;
+    if (!(await discord(content, opts))) return;
     sent.add(key);
   }
   await record();
@@ -99,13 +99,13 @@ async function notify(items) {
     const s = cr.status || {};
     if (!["escalate", "review_pr"].includes(s.verdict) || s.notifiedAt) continue;
     const name = cr.metadata.name;
-    try { await sendOnce(name, resultMessage(cr, MENTION), () => setStatus(name, { notifiedAt: new Date().toISOString() })); }
+    try { await sendOnce(name, resultMessage(cr, MENTION), { ping: s.verdict === "escalate" }, () => setStatus(name, { notifiedAt: new Date().toISOString() })); }
     catch (e) { log("notify failed", { name, err: String(e) }); }
   }
   // Investigations stuck in the queue: one message for all of them.
   const stuck = items.filter((c) => (!c.status?.phase || c.status.phase === "Pending") && !c.status?.queueAlertedAt
     && !sent.has(`queue/${c.metadata.name}`) && (Date.now() - Date.parse(c.metadata.creationTimestamp)) / 1000 > QUEUE_ALERT_S);
-  if (stuck.length && (await discord(queueMessage(stuck, MENTION)))) {
+  if (stuck.length && (await discord(queueMessage(stuck, MENTION), { ping: true }))) {
     for (const c of stuck) sent.add(`queue/${c.metadata.name}`);
     for (const c of stuck) {
       try { await setStatus(c.metadata.name, { queueAlertedAt: new Date().toISOString() }); }

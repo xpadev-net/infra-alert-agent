@@ -33,4 +33,4 @@ The agent writes `/work/verdict.json` (`{escalate, reason, action}`); the wrappe
 
 Investigations still queued after `QUEUE_ALERT_SECONDS` (default 3600) are reported once as well. `status.notifiedAt` / `status.queueAlertedAt` record delivery; failed deliveries are retried.
 
-Controller env: `DISCORD_WEBHOOK_URL` (secret) and `ESCALATION_MENTION` (`user:<id>` or `role:<id>`, optional). The webhook URL belongs to the controller only: never add it to the Job secret or log it, since the agent can read Pod logs. Roll out the CRD before (or together with) the controller, otherwise the new status fields are pruned.
+Controller env: `DISCORD_WEBHOOK_URL` (secret) and `ESCALATION_MENTION` (`everyone`, `user:<id>` or `role:<id>`, optional). The webhook URL belongs to the controller only: never add it to the Job secret or log it, since the agent can read Pod logs. Roll out the CRD before (or together with) the controller, otherwise the new status fields are pruned.

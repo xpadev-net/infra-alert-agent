@@ -34,6 +34,17 @@ test("only escalations mention", () => {
   assert.deepEqual(parseMention("@everyone"), { text: "", allowed: { parse: [] } });
 });
 
+test("everyone pings only when asked to", async (t) => {
+  const mention = parseMention("everyone");
+  assert.match(resultMessage(cr({ verdict: "escalate" }), mention), /@everyone/);
+  const bodies = [];
+  t.mock.method(globalThis, "fetch", async (_, o) => { bodies.push(JSON.parse(o.body)); return new Response(null, { status: 204 }); });
+  const send = createNotifier({ url: "https://discord.invalid/x", mention });
+  assert.equal(await send("injected @everyone"), true);
+  assert.equal(await send("@everyone", { ping: true }), true);
+  assert.deepEqual(bodies.map((b) => b.allowed_mentions), [{ parse: [] }, { parse: ["everyone"] }]);
+});
+
 test("the webhook url never reaches the logs, and failures back off", async (t) => {
   const lines = [];
   t.mock.method(console, "log", (l) => lines.push(l));
