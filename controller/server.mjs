@@ -3,6 +3,7 @@
 // Zero dependencies (Node >= 20). Polling instead of watch keeps it simple and robust.
 import { k8s, mergePatch, log, CR_PATH, GROUP, VERSION } from "../lib/k8s.mjs";
 import { usageOk } from "../lib/opencode.mjs";
+import { jobFor } from "../lib/job.mjs";
 import { decide } from "../lib/verdict.mjs";
 import { createNotifier, parseMention, queueMessage, resultMessage } from "../lib/discord.mjs";
 
@@ -25,6 +26,8 @@ const DISCORD_URL = env("DISCORD_WEBHOOK_URL", "");
 const discord = createNotifier({ url: DISCORD_URL, mention: MENTION });
 const RETENTION_S = Number(env("CR_RETENTION_SECONDS", "604800"));
 
+const JOB = { workerNamespace: WORKER_NAMESPACE, image: JOB_IMAGE, serviceAccount: JOB_SA, secretName: JOB_SECRET, deadlineSeconds: DEADLINE_S, clientId: OPENCODE_CLIENT_ID, model: OPENCODE_MODEL };
+
 // usageOk() hits the OpenCode API; don't do that on every 10s tick while blocked.
 let usageCache = { ok: true, at: 0 };
 async function usageAllows() {
@@ -35,36 +38,6 @@ async function usageAllows() {
 const crPath = (name) => `${CR_PATH()}/${name}`;
 const jobsPath = `/apis/batch/v1/namespaces/${WORKER_NAMESPACE}/jobs`;
 const setStatus = (name, status) => mergePatch(`${crPath(name)}/status`, { status });
-
-function jobFor(cr) {
-  const name = cr.metadata.name;
-  return {
-    apiVersion: "batch/v1", kind: "Job",
-    metadata: { name, namespace: WORKER_NAMESPACE, labels: { app: "alert-agent-job", "alert-agent/investigation": name },
-      ownerReferences: [{ apiVersion: `${GROUP}/${VERSION}`, kind: "AlertInvestigation", name, uid: cr.metadata.uid }] },
-    spec: {
-      backoffLimit: 0, activeDeadlineSeconds: DEADLINE_S, ttlSecondsAfterFinished: 86400,
-      template: {
-        metadata: { labels: { app: "alert-agent-job" } },
-        spec: {
-          restartPolicy: "Never", serviceAccountName: JOB_SA,
-          volumes: [{ name: "opencode-oidc", projected: { sources: [{ serviceAccountToken: { audience: "https://opencode.ai/console", expirationSeconds: 3600, path: "token" } }] } }],
-          containers: [{
-            name: "agent", image: JOB_IMAGE, command: ["/job/entrypoint.sh"], imagePullPolicy: "Always",
-            env: [
-              { name: "ALERT_JSON", value: cr.spec.alertJson }, { name: "JOB_NAME", value: name },
-              { name: "OPENCODE_CLIENT_ID", value: OPENCODE_CLIENT_ID },
-              ...(OPENCODE_MODEL ? [{ name: "OPENCODE_MODEL", value: OPENCODE_MODEL }] : []),
-            ],
-            volumeMounts: [{ name: "opencode-oidc", mountPath: "/var/run/secrets/opencode", readOnly: true }],
-            envFrom: [{ secretRef: { name: JOB_SECRET } }],
-            resources: { requests: { cpu: "200m", memory: "512Mi" }, limits: { cpu: "1", memory: "2Gi" } },
-          }],
-        },
-      },
-    },
-  };
-}
 
 // The Job publishes its report and writes {reportUrl, prUrl, summary, verdict} to its termination message.
 async function result(name) {
@@ -166,7 +139,7 @@ async function schedule(items) {
     if (running >= MAX_CONCURRENT) { await wait(cr, "waiting: concurrency"); continue; }
     if (startedToday >= MAX_PER_DAY) { await wait(cr, "waiting: daily cap"); continue; }
     if (!(await usageAllows())) { await wait(cr, "waiting: opencode usage"); continue; }
-    try { await k8s("POST", jobsPath, jobFor(cr)); } catch (e) { if (e.status !== 409) throw e; }
+    try { await k8s("POST", jobsPath, jobFor(cr, JOB)); } catch (e) { if (e.status !== 409) throw e; }
     await setStatus(name, { phase: "Running", jobName: name, startedAt: new Date().toISOString(), message: "" });
     running++; startedToday++;
     log("job created", { name });

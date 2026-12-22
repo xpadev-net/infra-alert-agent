@@ -4,10 +4,10 @@ Grafana alert → in-cluster dispatcher → `AlertInvestigation` CR → controll
 
 - `dispatcher/server.mjs`: validates the Grafana webhook (Bearer secret), allowlists alerts, de-duplicates (cooldown per fingerprint), then creates an `AlertInvestigation` custom resource (it has no permission to create Jobs).
 - `controller/server.mjs`: a FIFO queue. It starts Pending CRs oldest-first as Jobs in the worker namespace (`WORKER_NAMESPACE`) while the concurrency cap, daily cap and OpenCode Go usage meter allow it; otherwise they stay Pending (nothing is dropped). Pending longer than `QUEUE_TTL_SECONDS` becomes `Expired`; failed runs stay as `Failed` CRs (the dead-letter list, `kubectl get ainv`) until garbage-collected.
-- `job/entrypoint.sh`: clones infra, runs `opencode run` with a read-only kubeconfig (ServiceAccount) and **no** GitHub token in the agent's environment; the wrapper pushes a `claude/alert-*` branch and opens a **draft** PR. Never merges.
+- `job/entrypoint.sh`: one Pod, three containers run in order and sharing only `/work`. `prepare` clones infra and renders the prompt; `agent` runs `opencode run` with a read-only kubeconfig (ServiceAccount) and **no** GitHub token; `publish` copies the changed files into a fresh clone, pushes a `claude/alert-*` branch and opens a **draft** PR. Never merges. `publish` treats `/work` as untrusted: it never runs git in the agent's checkout and never follows its symlinks. Logs: `kubectl logs -n alert-agent-worker job/<name> -c agent`.
 - Manifests live in `xpadev-net/infra` (ArgoCD). This repo is public: no secrets here.
 
-Env/secrets (Job secret `alert-agent-job`): `OPENCODE_API_KEY`, `GITHUB_TOKEN` (fine-grained, infra only: contents+pull requests write).
+Env/secrets (Job secret `alert-agent-job`, `prepare` and `publish` containers only): `GITHUB_TOKEN` (fine-grained, infra only: contents+pull requests write).
 Model is `OPENCODE_MODEL` (set on the controller, passed to Jobs; default `opencode-go/deepseek-v4.1-flash`; verify against `/inference/go/v1/models`).
 
 ## CRD
