@@ -17,6 +17,7 @@ test("only prepare and publish get the GitHub secret", () => {
   assert.deepEqual(pod.containers.map((c) => c.name), ["publish"]);
   const agent = pod.initContainers[1];
   assert.equal(agent.envFrom, undefined);
+  assert.ok(!agent.volumeMounts.some((m) => m.name === "trusted"));
   assert.ok(!JSON.stringify(agent).includes("gh\""));
   for (const c of [pod.initContainers[0], pod.containers[0]]) assert.equal(c.envFrom[0].secretRef.name, "gh");
 });
@@ -26,13 +27,13 @@ function setup(t, opencode) {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "job-")));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const p = (...a) => path.join(dir, ...a);
-  for (const d of ["bin", "home", "remote/o"]) fs.mkdirSync(p(d), { recursive: true });
+  for (const d of ["bin", "home", "remote/o", "trusted"]) fs.mkdirSync(p(d), { recursive: true });
   const bin = (name, body) => fs.writeFileSync(p("bin", name), `#!/usr/bin/env bash\n${body}\n`, { mode: 0o755 });
   bin("curl", `case "$*" in *"-d @-"*) cat > "${p("pr.json")}"; echo '{"html_url":"https://github.com/o/r/pull/7"}';; *pulls*) echo '[]';; *) echo '{}';; esac`);
   bin("timeout", 'shift; exec "$@"');
   bin("opencode", opencode);
   fs.writeFileSync(p("home/.gitconfig"), `[url "file://${p("remote")}/"]\n\tinsteadOf = https://github.com/\n[user]\n\tname = t\n\temail = t@example.com\n[init]\n\tdefaultBranch = master\n[uploadpack]\n\tallowAnySHA1InWant = true\n`);
-  const env = { PATH: `${p("bin")}:${process.env.PATH}`, HOME: p("home"), WORK_DIR: p("work"), TERMINATION_LOG: p("term"), TARGET_REPO: "o/r", T: dir };
+  const env = { PATH: `${p("bin")}:${process.env.PATH}`, HOME: p("home"), WORK_DIR: p("work"), TRUSTED_DIR: p("trusted"), TERMINATION_LOG: p("term"), TARGET_REPO: "o/r", T: dir };
   const git = (...a) => execFileSync("git", a, { env, encoding: "utf8" });
   git("init", "-q", p("seed"));
   fs.writeFileSync(p("seed/a.yml"), "limit: 1\n"); fs.writeFileSync(p("seed/old.yml"), "x\n");
@@ -86,6 +87,19 @@ ln -s "$T/environ" "$WORK_DIR/report.md"; ln -s "$T/environ" "$WORK_DIR/pr.md"; 
   assert.ok(!fs.existsSync(j.p("pwned")), "agent-controlled git config or hook ran in publish");
   assert.equal(j.remote("log", "--all", "-p", `-S${TOKEN}`, "--format=%H").trim(), "");
   assert.ok(!fs.readFileSync(j.p("pr.json"), "utf8").includes(TOKEN));
+});
+
+test("an oversized report says that it was cut", (t) => {
+  const j = setup(t, `head -c 600000 /dev/zero | tr '\\0' x > "$WORK_DIR/report.md"; ${VERDICT}`);
+  j.run();
+  assert.match(j.remote("log", "-1", "-p", "--format=", "master"), /truncated at 500000 bytes/);
+});
+
+test("the legacy single-container call still works", (t) => {
+  const j = setup(t, `echo 'limit: 2' > a.yml; ${VERDICT}`);
+  const r = j.step("all", { ...j.gh, OPENCODE_API_KEY: "k" });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(JSON.parse(fs.readFileSync(j.p("term"), "utf8")).prUrl, "https://github.com/o/r/pull/7");
 });
 
 test("a symlinked checkout is refused, and the agent step refuses the token", (t) => {

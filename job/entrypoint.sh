@@ -10,6 +10,7 @@ set -euo pipefail
 STEP="${1:-all}"
 JOB_DIR="$(cd "$(dirname "$0")" && pwd)"
 WORK="${WORK_DIR:-/work}"
+TRUSTED="${TRUSTED_DIR:-/trusted}"   # prepare -> publish only; not mounted in the agent container
 REPO="${TARGET_REPO:-xpadev-net/infra}"
 REPO_URL="https://github.com/${REPO}.git"
 BASE="${TARGET_BASE_BRANCH:-master}"
@@ -35,7 +36,7 @@ prepare() {
   use_github_token
   mkdir -p "$WORK"
   git clone --depth 50 --branch "$BASE" "$REPO_URL" "$WORK/repo"
-  git -C "$WORK/repo" rev-parse HEAD > "$WORK/base-sha"
+  git -C "$WORK/repo" rev-parse HEAD > "$TRUSTED/base-sha"
 
   # Open alert-agent PRs (head claude/alert-*): shown to the agent, which decides whether its fix duplicates one.
   local prs txt="" n files prompt
@@ -125,7 +126,9 @@ finish() { # $1 = JSON for the controller (read from the termination message)
 
 # Copies one agent output into $IN. Never follows a symlink: it could point at /proc/self/environ.
 take() {
-  if [ -f "$WORK/$1" ] && [ ! -L "$WORK/$1" ]; then head -c 500000 "$WORK/$1" > "$IN/$1"; fi
+  [ -f "$WORK/$1" ] && [ ! -L "$WORK/$1" ] || return 0
+  head -c 500000 "$WORK/$1" > "$IN/$1"
+  if [ "$(wc -c < "$WORK/$1")" -gt 500000 ]; then printf '\n\n(truncated at 500000 bytes)\n' >> "$IN/$1"; fi
 }
 
 publish() {
@@ -134,11 +137,10 @@ publish() {
   ALERTNAME="$(jq -r '.alertname' <<<"$ALERT_JSON")"
   local branch="claude/alert-${JOB_NAME}" f rc base_sha verdict pr_url="" title body pr_json clone report report_url summary
   IN="$(mktemp -d)"
-  for f in report.md pr.md verdict.json agent-rc base-sha; do take "$f"; done
+  for f in report.md pr.md verdict.json agent-rc; do take "$f"; done
   rc="$(cat "$IN/agent-rc" 2>/dev/null || true)"
   [[ "$rc" =~ ^[0-9]+$ ]] || rc=1
-  base_sha="$(cat "$IN/base-sha" 2>/dev/null || true)"
-  [[ "$base_sha" =~ ^[0-9a-f]{40}$ ]] || { echo "bad base sha" >&2; exit 1; }
+  base_sha="$(cat "$TRUSTED/base-sha")"
 
   # The agent's verdict; null when missing or malformed, which the controller escalates.
   verdict="$(jq -ce 'if (.escalate | type) == "boolean" and (.reason | type) == "string"
@@ -194,6 +196,7 @@ publish() {
 case "$STEP" in
   prepare|agent|publish) "$STEP" ;;
   # Controllers older than the three-container Job pass no step. That gives no isolation; remove once rolled out.
-  all) "$0" prepare; env -u GITHUB_TOKEN "$0" agent; "$0" publish ;;
+  all) TRUSTED_DIR="$(mktemp -d)"; export TRUSTED_DIR
+    "$0" prepare; env -u GITHUB_TOKEN "$0" agent; "$0" publish ;;
   *) echo "unknown step: $STEP" >&2; exit 2 ;;
 esac
