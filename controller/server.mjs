@@ -3,6 +3,8 @@
 // Zero dependencies (Node >= 20). Polling instead of watch keeps it simple and robust.
 import { k8s, mergePatch, log, CR_PATH, GROUP, VERSION } from "../lib/k8s.mjs";
 import { usageOk } from "../lib/opencode.mjs";
+import { decide } from "../lib/verdict.mjs";
+import { createNotifier, parseMention, queueMessage, resultMessage } from "../lib/discord.mjs";
 
 const env = (k, d) => process.env[k] ?? d;
 const NAMESPACE = env("NAMESPACE", "alert-agent");
@@ -17,6 +19,9 @@ const OPENCODE_MODEL = env("OPENCODE_MODEL", ""); // empty = entrypoint default
 const MAX_CONCURRENT = Number(env("MAX_CONCURRENT", "1"));
 const MAX_PER_DAY = Number(env("MAX_PER_DAY", "10"));
 const QUEUE_TTL_S = Number(env("QUEUE_TTL_SECONDS", "86400")); // Pending longer than this -> Expired (dead letter)
+const QUEUE_ALERT_S = Number(env("QUEUE_ALERT_SECONDS", "3600")); // Pending longer than this -> tell a human
+const MENTION = parseMention(env("ESCALATION_MENTION", "")); // user:<id> or role:<id>
+const discord = createNotifier({ url: env("DISCORD_WEBHOOK_URL", ""), mention: MENTION });
 const RETENTION_S = Number(env("CR_RETENTION_SECONDS", "604800"));
 
 // usageOk() hits the OpenCode API; don't do that on every 10s tick while blocked.
@@ -60,16 +65,53 @@ function jobFor(cr) {
   };
 }
 
-// The Job publishes its report and writes {reportUrl, prUrl, summary} to its termination message.
+// The Job publishes its report and writes {reportUrl, prUrl, summary, verdict} to its termination message.
 async function result(name) {
   try {
     const pods = await k8s("GET", `/api/v1/namespaces/${WORKER_NAMESPACE}/pods?labelSelector=${encodeURIComponent(`job-name=${name}`)}`);
     for (const p of pods.items || []) {
       const msg = p.status?.containerStatuses?.[0]?.state?.terminated?.message;
-      if (msg) { const r = JSON.parse(msg); return { reportUrl: r.reportUrl || undefined, prUrl: r.prUrl || undefined, summary: r.summary || undefined }; }
+      if (msg) { const r = JSON.parse(msg); return { reportUrl: r.reportUrl || undefined, prUrl: r.prUrl || undefined, summary: r.summary || undefined, verdict: r.verdict }; }
     }
   } catch (e) { log("result read failed", { name, err: String(e) }); }
   return {};
+}
+
+// Terminal status for a finished Job, including whether a human is needed.
+async function finished(name, phase, message) {
+  const r = await result(name);
+  const { verdict: _, ...links } = r;
+  return { phase, ...(message ? { message } : {}), ...links, ...decide({ jobFailed: phase === "Failed", message, r }), finishedAt: new Date().toISOString() };
+}
+
+// Sends once, then records it in status. `sent` keeps a failing status write from re-sending every tick.
+const sent = new Set();
+async function sendOnce(key, content, record) {
+  if (!sent.has(key)) {
+    if (!(await discord(content))) return;
+    sent.add(key);
+  }
+  await record();
+}
+
+async function notify(items) {
+  for (const cr of items) {
+    const s = cr.status || {};
+    if (!["escalate", "review_pr"].includes(s.verdict) || s.notifiedAt) continue;
+    const name = cr.metadata.name;
+    try { await sendOnce(name, resultMessage(cr, MENTION), () => setStatus(name, { notifiedAt: new Date().toISOString() })); }
+    catch (e) { log("notify failed", { name, err: String(e) }); }
+  }
+  // Investigations stuck in the queue: one message for all of them.
+  const stuck = items.filter((c) => (!c.status?.phase || c.status.phase === "Pending") && !c.status?.queueAlertedAt
+    && !sent.has(`queue/${c.metadata.name}`) && (Date.now() - Date.parse(c.metadata.creationTimestamp)) / 1000 > QUEUE_ALERT_S);
+  if (stuck.length && (await discord(queueMessage(stuck, MENTION)))) {
+    for (const c of stuck) sent.add(`queue/${c.metadata.name}`);
+    for (const c of stuck) {
+      try { await setStatus(c.metadata.name, { queueAlertedAt: new Date().toISOString() }); }
+      catch (e) { log("notify failed", { name: c.metadata.name, err: String(e) }); }
+    }
+  }
 }
 
 // Running CRs follow their Job; terminal CRs (Succeeded / Failed = dead letters /
@@ -81,13 +123,13 @@ async function reconcile(cr) {
     let job;
     try { job = await k8s("GET", `${jobsPath}/${name}`); }
     catch (e) {
-      if (e.status === 404) { await setStatus(name, { phase: "Failed", message: "job disappeared", finishedAt: new Date().toISOString() }); return; }
+      if (e.status === 404) { await setStatus(name, await finished(name, "Failed", "job disappeared")); return; }
       throw e;
     }
-    if (job.status?.succeeded) await setStatus(name, { phase: "Succeeded", ...(await result(name)), finishedAt: new Date().toISOString() });
+    if (job.status?.succeeded) await setStatus(name, await finished(name, "Succeeded"));
     else if (job.status?.failed) {
       const cond = (job.status.conditions || []).find((c) => c.type === "Failed");
-      await setStatus(name, { phase: "Failed", message: cond?.reason || "job failed", ...(await result(name)), finishedAt: new Date().toISOString() });
+      await setStatus(name, await finished(name, "Failed", cond?.reason || "job failed"));
     }
     return;
   }
@@ -113,7 +155,8 @@ async function schedule(items) {
   for (const cr of pending) {
     const name = cr.metadata.name;
     if ((now - Date.parse(cr.metadata.creationTimestamp)) / 1000 > QUEUE_TTL_S) {
-      await setStatus(name, { phase: "Expired", message: "waited in the queue too long", finishedAt: new Date().toISOString() });
+      await setStatus(name, { phase: "Expired", message: "waited in the queue too long",
+        verdict: "escalate", verdictReason: "キューの期限切れで調査されませんでした", verdictAction: "アラートを直接確認する", finishedAt: new Date().toISOString() });
       continue;
     }
     if (running >= MAX_CONCURRENT) { await wait(cr, "waiting: concurrency"); continue; }
@@ -133,6 +176,7 @@ async function tick() {
   }
   const fresh = (await k8s("GET", CR_PATH())).items || [];
   try { await schedule(fresh); } catch (e) { log("schedule failed", { err: String(e) }); }
+  await notify((await k8s("GET", CR_PATH())).items || []);
 }
 
 log("controller starting", { namespace: NAMESPACE, workerNamespace: WORKER_NAMESPACE, crd: `${GROUP}/${VERSION}` });

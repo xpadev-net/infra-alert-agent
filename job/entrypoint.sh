@@ -99,6 +99,11 @@ AGENT_RC=${PIPESTATUS[0]}
 set -e
 echo "agent exit code: $AGENT_RC"
 
+# The agent's verdict; null when missing or malformed, which the controller escalates.
+VERDICT="$(jq -ce 'if (.escalate | type) == "boolean" and (.reason | type) == "string"
+  then {escalate, reason: .reason[0:250], action: ((.action // "") | tostring)[0:250]} else error("malformed") end' /work/verdict.json 2>/dev/null)" || VERDICT=null
+[ -n "$VERDICT" ] || VERDICT=null
+
 PR_URL=""
 if [ -n "$(git status --porcelain)" ]; then
   TITLE="$(head -n1 /work/pr.md 2>/dev/null | sed 's/^# *//')"; : "${TITLE:=Fix: ${ALERTNAME}}"
@@ -111,6 +116,8 @@ if [ -n "$(git status --porcelain)" ]; then
 Triggered by Grafana alert \`${ALERTNAME}\` (job \`${JOB_NAME}\`). Auto-generated; review carefully. Never auto-merged." --arg h "$BRANCH" --arg base "$BASE" '{title:$t, body:$b, head:$h, base:$base, draft:true}' \
     | curl -fsS -H "Authorization: Bearer ${GITHUB_TOKEN}" -H 'Accept: application/vnd.github+json' -d @- "https://api.github.com/repos/${REPO}/pulls")" || { echo "PR creation failed" >&2; PR_JSON="{}"; }
   PR_URL="$(jq -r '.html_url // empty' <<<"$PR_JSON")"
+  # A fix that never became a PR would otherwise go unnoticed.
+  [ -n "$PR_URL" ] || VERDICT="$(jq -nc --arg b "$BRANCH" '{escalate: true, reason: "修正PRの作成に失敗しました", action: "ブランチ \($b) からPRを作成する"}')"
 fi
 
 # Full report: the agent's report.md, else the PR description, else a stub.
@@ -119,6 +126,7 @@ REPORT=/work/final-report.md
   echo "# ${ALERTNAME} (${JOB_NAME})"; echo
   echo "- time: $(date -u +%FT%TZ)  agent exit: ${AGENT_RC}"
   [ -n "$PR_URL" ] && echo "- draft PR: ${PR_URL}"
+  jq -r 'if . == null then "- verdict: (none)" else "- escalate: \(.escalate) — \(.reason)" end' <<<"$VERDICT"
   echo
   if [ -s /work/report.md ]; then cat /work/report.md
   elif [ -s /work/pr.md ]; then cat /work/pr.md
@@ -127,5 +135,5 @@ REPORT=/work/final-report.md
 } > "$REPORT"
 REPORT_URL="$(publish_report "$REPORT")"
 SUMMARY="$( { grep -v '^[#`-]' /work/report.md 2>/dev/null | grep -v '^[[:space:]]*$' | head -n3 | tr '\n' ' ' | cut -c1-300; } 2>/dev/null || true )"
-finish "$(jq -nc --arg r "$REPORT_URL" --arg p "$PR_URL" --arg s "$SUMMARY" --arg rc "$AGENT_RC" '{reportUrl:$r, prUrl:$p, summary:$s, agentExit:$rc}')"
+finish "$(jq -nc --arg r "$REPORT_URL" --arg p "$PR_URL" --arg s "$SUMMARY" --arg rc "$AGENT_RC" --argjson v "$VERDICT" '{reportUrl:$r, prUrl:$p, summary:$s, agentExit:$rc, verdict:$v}')"
 echo "report: ${REPORT_URL:-<publish failed>} pr: ${PR_URL:-none}"

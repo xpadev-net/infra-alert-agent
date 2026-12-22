@@ -20,4 +20,17 @@ resources:
 ```
 
 ## Reports
-Each investigation publishes its full report as `reports/YYYY-MM-DD/HHMMSS-<alert>-<job>.md` (UTC) on the base branch of the target repo (`[skip ci]`; falls back to the orphan branch `alert-reports` if the push is rejected; override with `REPORT_BRANCH`). The Job passes `{reportUrl, prUrl, summary}` to the controller via its termination message, which lands in the CR `status`. There is no Discord notification; the draft fix PR (if any) is separate.
+Each investigation publishes its full report as `reports/YYYY-MM-DD/HHMMSS-<alert>-<job>.md` (UTC) on the base branch of the target repo (`[skip ci]`; falls back to the orphan branch `alert-reports` if the push is rejected; override with `REPORT_BRANCH`). The Job passes `{reportUrl, prUrl, summary}` to the controller via its termination message, which lands in the CR `status`. The draft fix PR (if any) is separate.
+
+## Escalation
+The agent writes `/work/verdict.json` (`{escalate, reason, action}`); the wrapper passes it along in the termination message and the controller stores the outcome in the CR `status.verdict` and posts to Discord:
+
+| verdict | when | Discord |
+|---|---|---|
+| `no_action` | nothing left to do | none |
+| `review_pr` | a draft PR was opened and is enough | message, no mention |
+| `escalate` | a human must act; also failed or expired investigations and missing/malformed verdicts | message with mention |
+
+Investigations still queued after `QUEUE_ALERT_SECONDS` (default 3600) are reported once as well. `status.notifiedAt` / `status.queueAlertedAt` record delivery; failed deliveries are retried.
+
+Controller env: `DISCORD_WEBHOOK_URL` (secret) and `ESCALATION_MENTION` (`user:<id>` or `role:<id>`, optional). The webhook URL belongs to the controller only: never add it to the Job secret or log it, since the agent can read Pod logs. Roll out the CRD before (or together with) the controller, otherwise the new status fields are pruned.

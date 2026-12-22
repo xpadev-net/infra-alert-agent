@@ -19,6 +19,7 @@ spec:
       additionalPrinterColumns:
         - { name: Alert, type: string, jsonPath: .spec.alertname }
         - { name: Phase, type: string, jsonPath: .status.phase }
+        - { name: Verdict, type: string, jsonPath: .status.verdict }
         - { name: Job, type: string, jsonPath: .status.jobName }
         - { name: Report, type: string, jsonPath: .status.reportUrl, priority: 1 }
         - { name: Age, type: date, jsonPath: .metadata.creationTimestamp }
@@ -45,3 +46,9 @@ spec:
                 reportUrl: { type: string }
                 prUrl: { type: string }
                 summary: { type: string }
+                # escalate = a human must act; review_pr = only the draft PR needs review.
+                verdict: { type: string, enum: [no_action, review_pr, escalate] }
+                verdictReason: { type: string }
+                verdictAction: { type: string }
+                notifiedAt: { type: string }
+                queueAlertedAt: { type: string }
